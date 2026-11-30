@@ -711,6 +711,9 @@ class MacOSPortTest(absltest.TestCase):
     msa_np = rng.standard_normal((s_extra, n_res, c_m)).astype(np.float32) * 0.5
     msa_mask_np = np.ones((s_extra, n_res), dtype=np.float32)
     msa_mask_np[-3:, :] = 0.0
+    # An entirely masked residue column exercises GlobalAttention's uniform
+    # all-masked softmax. Masked rows still carry nonzero activations and biases.
+    msa_mask_np[:, -1] = 0.0
     pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32) * 0.5
     pair_mask_np = np.ones((n_res, n_res), dtype=np.float32)
 
@@ -788,10 +791,9 @@ class MacOSPortTest(absltest.TestCase):
     out_msa, out_pair = rt_fp32.run_extra_msa_block_fused(
         prefix, 0, msa_np, msa_mask_np, pair_np, pair_mask_np
     )
-    # Check exact parity on all active (unmasked) MSA entries and the full pair output.
-    active = msa_mask_np > 0
+    # Masked representations matter for all-masked attention and must agree too.
     np.testing.assert_allclose(
-        out_msa[active], np.asarray(ref_out["msa"])[active], rtol=1e-3, atol=1e-4
+        out_msa, np.asarray(ref_out["msa"]), rtol=1e-3, atol=1e-4
     )
     np.testing.assert_allclose(out_pair, np.asarray(ref_out["pair"]), rtol=1e-3, atol=1e-4)
     rt_fp32.close()

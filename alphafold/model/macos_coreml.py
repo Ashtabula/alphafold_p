@@ -68,6 +68,22 @@ def _mil_linear_param(x, w, b=None):
   return y
 
 
+def _mil_sdpa_with_all_masked_mean(query, key, value, attn_mask, key_mask):
+  """Match JAX's uniform softmax when every key is masked.
+
+  An additive finite mask preserves QK/pair-bias differences on empty rows.
+  JAX replaces every logit with the same constant there, so its context is
+  the unweighted mean of V (including nonzero padded activations).
+  """
+  context = mb.scaled_dot_product_attention(
+      query=query, key=key, value=value, attn_mask=attn_mask)
+  has_keys = mb.greater(
+      x=mb.reduce_sum(x=key_mask, axes=[-1], keep_dims=True),
+      y=np.float32(0.0))
+  mean_value = mb.reduce_mean(x=value, axes=[-2], keep_dims=True)
+  return mb.select(cond=has_keys, a=context, b=mean_value)
+
+
 def build_parameterized_pair_stack_coreml(
     num_res: int,
     c_z: int = 128,
@@ -135,7 +151,8 @@ def build_parameterized_pair_stack_coreml(
     q = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=q_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     k = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=k_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     v = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=v_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
-    weighted = mb.scaled_dot_product_attention(query=q, key=k, value=v, attn_mask=attn_mask)
+    weighted = _mil_sdpa_with_all_masked_mean(
+        q, k, v, attn_mask, mb.expand_dims(x=pm, axes=[1, 2]))
     weighted = mb.reshape(x=mb.transpose(x=weighted, perm=[0, 2, 1, 3]), shape=[N, N, HD])
     gate = mb.sigmoid(x=_mil_linear_param(act, g_w, g_b))
     out = _mil_linear_param(mb.mul(x=weighted, y=gate), o_w, o_b)
@@ -309,7 +326,8 @@ def build_parameterized_msa_opm_coreml(
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = mb.scaled_dot_product_attention(query=qr, key=kr, value=vr, attn_mask=attn_mask_r)
+    wr = _mil_sdpa_with_all_masked_mean(
+        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -324,7 +342,8 @@ def build_parameterized_msa_opm_coreml(
     qc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_q_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
     kc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_k_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
     vc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_v_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
-    wc = mb.scaled_dot_product_attention(query=qc, key=kc, value=vc, attn_mask=m_bias_c)
+    wc = _mil_sdpa_with_all_masked_mean(
+        qc, kc, vc, m_bias_c, mb.expand_dims(x=mask_t, axes=[1, 2]))
     wc = mb.reshape(x=mb.transpose(x=wc, perm=[0, 2, 1, 3]), shape=[N, S, HD])
     gc_ = mb.sigmoid(x=_mil_linear_param(act_c, mc_g_w, mc_g_b))
     out_c = mb.transpose(x=_mil_linear_param(mb.mul(x=wc, y=gc_), mc_o_w, mc_o_b), perm=[1, 0, 2])
@@ -526,7 +545,8 @@ def build_parameterized_extra_msa_row_attn_coreml(
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = mb.scaled_dot_product_attention(query=qr, key=kr, value=vr, attn_mask=attn_mask_r)
+    wr = _mil_sdpa_with_all_masked_mean(
+        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa_out = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -594,7 +614,12 @@ def build_parameterized_extra_msa_col_global_attn_coreml(
         x=mb.sub(x=mask_b, y=np.float32(1.0)),
         y=np.float32(-SOFTMAX_MASK_VALUE),
     )
-    weights = mb.softmax(x=mb.add(x=logits, y=neg_mask), axis=-1)
+    # GlobalAttention replaces masked logits; additive bias is not equivalent
+    # on an entirely masked column with nonzero projection offsets.
+    masked_logits = mb.select(
+        cond=mb.not_equal(x=mask_b, y=np.float32(0.0)),
+        a=logits, b=np.float32(SOFTMAX_MASK_VALUE))
+    weights = mb.softmax(x=masked_logits, axis=-1)
     w_avg = mb.matmul(x=weights, y=v)
     w_avg_flat = mb.reshape(x=w_avg, shape=[B, 1, HD])
     gate = mb.sigmoid(x=_mil_linear_param(act, mc_g_w, mc_g_b))
