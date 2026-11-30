@@ -92,6 +92,7 @@ class RunModel:
       coreml_compute_units: str = 'CPU_AND_GPU',
       coreml_subgraphs: Optional[Sequence[str]] = None,
       coreml_work_dir: Optional[str] = None,
+      coreml_compact_main_msa: bool = False,
   ):
     self.config = copy.deepcopy(config)
     if subbatch_size is not None:
@@ -112,6 +113,7 @@ class RunModel:
             compute_units=coreml_compute_units,
             enabled_subgraphs=subgraphs,
             work_dir=coreml_work_dir,
+            compact_main_msa=coreml_compact_main_msa,
         )
       else:
         logging.warning(
@@ -141,12 +143,14 @@ class RunModel:
     def _apply_jax_fn(params, rng, batch):
       return transformed.apply(params, rng, batch)
 
-    def _apply_coreml_fn(params, rng, batch):
+    def _apply_coreml_fn(params, rng, batch, preparation_generation):
+      del preparation_generation
       return transformed.apply(params, rng, batch)
 
     self._apply_jax = jax.jit(_apply_jax_fn)
     self._apply_coreml = (
-        jax.jit(_apply_coreml_fn) if self._coreml_runtime is not None else None
+        jax.jit(_apply_coreml_fn, static_argnums=(3,))
+        if self._coreml_runtime is not None else None
     )
     self.apply = self._apply_jax
     self.init = jax.jit(transformed.init)
@@ -261,10 +265,14 @@ class RunModel:
               num_extra_seq=num_extra_seq,
               num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
           )
+        generation = self._coreml_runtime.preparation_generation
+        # Dispatch availability is selected while tracing. Include preparation
+        # generation in the static JIT key instead of destroying executables
+        # (and their native callback lifetimes) via clear_cache during recovery.
         self._coreml_runtime.last_runtime_error = None
         with _macos_coreml.active_coreml_runtime(self._coreml_runtime):
           result = self._apply_coreml(
-              self.params, jax.random.PRNGKey(random_seed), feat
+              self.params, jax.random.PRNGKey(random_seed), feat, generation
           )
           tree.map(lambda x: x.block_until_ready(), result)
         if self._coreml_runtime.last_runtime_error is not None:

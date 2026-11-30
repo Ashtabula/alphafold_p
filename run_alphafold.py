@@ -278,6 +278,8 @@ flags.DEFINE_enum(
     ['fp16', 'fp32'],
     'Compute precision for Core ML hybrid subgraphs on macOS.',
 )
+flags.DEFINE_boolean('coreml_compact_main_msa', False,
+                     'Experimental guarded Main MSA padding compaction; opt-in only.')
 flags.DEFINE_enum(
     'coreml_compute_units',
     'CPU_AND_GPU',
@@ -772,6 +774,7 @@ def main(argv):
         use_coreml=FLAGS.use_coreml,
         coreml_precision=FLAGS.coreml_precision,
         coreml_compute_units=FLAGS.coreml_compute_units,
+        coreml_compact_main_msa=FLAGS.coreml_compact_main_msa,
     )
 
   for model_name in model_names:
