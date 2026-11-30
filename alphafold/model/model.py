@@ -136,8 +136,20 @@ class RunModel:
             ensemble_representations=True,
         )
 
-    self.apply = jax.jit(hk.transform(_forward_fn).apply)
-    self.init = jax.jit(hk.transform(_forward_fn).init)
+    transformed = hk.transform(_forward_fn)
+
+    def _apply_jax_fn(params, rng, batch):
+      return transformed.apply(params, rng, batch)
+
+    def _apply_coreml_fn(params, rng, batch):
+      return transformed.apply(params, rng, batch)
+
+    self._apply_jax = jax.jit(_apply_jax_fn)
+    self._apply_coreml = (
+        jax.jit(_apply_coreml_fn) if self._coreml_runtime is not None else None
+    )
+    self.apply = self._apply_jax
+    self.init = jax.jit(transformed.init)
 
   def close(self) -> None:
     """Releases Core ML models and parameter references to free memory."""
@@ -215,31 +227,81 @@ class RunModel:
         'Running predict with shape(feat) = %s',
         tree.map(lambda x: x.shape, feat),
     )
-    if self._coreml_runtime is not None and _macos_coreml is not None:
+    if (
+        self._coreml_runtime is not None
+        and self._apply_coreml is not None
+        and _macos_coreml is not None
+    ):
+      result = None
       try:
+        evo_cfg = self.config.model.embeddings_and_evoformer
         seq_mask = feat.get('seq_mask')
         msa_feat = feat.get('msa_feat')
+        extra_msa = feat.get('extra_msa')
         num_res = int(seq_mask.shape[-1]) if seq_mask is not None else 0
-        num_seq = int(msa_feat.shape[-3]) if (msa_feat is not None and msa_feat.ndim >= 3) else 0
+        num_seq = (
+            int(msa_feat.shape[-3])
+            if (msa_feat is not None and msa_feat.ndim >= 3)
+            else 0
+        )
+        if evo_cfg.template.enabled and evo_cfg.template.embed_torsion_angles:
+          template_aatype = feat.get('template_aatype')
+          if template_aatype is not None and template_aatype.ndim >= 2:
+            num_seq += int(template_aatype.shape[-2])
+        num_extra_seq = (
+            int(extra_msa.shape[-2])
+            if (extra_msa is not None and extra_msa.ndim >= 2)
+            else 0
+        )
         if num_res > 0:
           self._coreml_runtime.prepare(
               self.params,
               num_res=num_res,
               num_seq=num_seq,
-              num_evoformer_blocks=int(
-                  self.config.model.embeddings_and_evoformer.evoformer_num_block
-              ),
+              num_extra_seq=num_extra_seq,
+              num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
           )
+        self._coreml_runtime.last_runtime_error = None
         with _macos_coreml.active_coreml_runtime(self._coreml_runtime):
-          result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+          result = self._apply_coreml(
+              self.params, jax.random.PRNGKey(random_seed), feat
+          )
+          tree.map(lambda x: x.block_until_ready(), result)
+        if self._coreml_runtime.last_runtime_error is not None:
+          err = self._coreml_runtime.last_runtime_error
+          self._coreml_runtime.last_runtime_error = None
+          raise err
       except Exception as exc:  # pylint: disable=broad-except
+        if result is not None:
+          for leaf in tree.leaves(result):
+            try:
+              leaf.block_until_ready()
+            except Exception:  # pylint: disable=broad-except
+              pass
+          result = None
+        try:
+          jax.effects_barrier()
+        except Exception:  # pylint: disable=broad-except
+          pass
         logging.warning(
             'Core ML hybrid execution failed (%r); falling back to JAX CPU.',
             exc,
         )
-        result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+        self._coreml_runtime.fallback_counts['predict_runtime_fallback'] = (
+            self._coreml_runtime.fallback_counts.get(
+                'predict_runtime_fallback', 0
+            )
+            + 1
+        )
+        self._coreml_runtime.close()
+        with _macos_coreml.active_coreml_runtime(None):
+          result = self._apply_jax(
+              self.params, jax.random.PRNGKey(random_seed), feat
+          )
     else:
-      result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+      result = self._apply_jax(
+          self.params, jax.random.PRNGKey(random_seed), feat
+      )
 
     # This block is to ensure benchmark timings are accurate. Some blocking is
     # already happening when computing get_confidence_metrics, and this ensures
