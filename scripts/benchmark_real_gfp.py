@@ -1,0 +1,227 @@
+"""Isolated authentic GFP input inspection and cold/warm model_3_ptm probe.
+
+Run each configuration as a separate process. Downloads are performed separately
+by prepare_gfp_inputs.py. No MSA compaction or quality reductions are applied.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import shutil
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.prepare_gfp_inputs import GFP
+
+
+def main():
+  parser = argparse.ArgumentParser()
+  parser.add_argument('--inspect-only', action='store_true')
+  parser.add_argument('--backend', choices=['cpu', 'c1', 'c2', 'ane'], default='c2')
+  parser.add_argument('--recycles', type=int, choices=[0, 3], default=0)
+  parser.add_argument('--subbatch', type=int, default=16)
+  parser.add_argument('--msa-file', default='uniref.a3m')
+  parser.add_argument('--capture-fused-inputs', action='store_true')
+  parser.add_argument('--capture-extra-inputs', action='store_true',
+                      help='Retain first complete extra-MSA input/output without compaction.')
+  parser.add_argument('--label', help='Fresh output directory name; preserves earlier runs.')
+  parser.add_argument('--separate-jax-compile', action='store_true',
+                      help='Time AOT JAX compilation separately before cold and warm execution.')
+  args = parser.parse_args()
+  build = Path(os.environ.get('LOOP_BUILD_ROOT', ROOT / '.loop/runtime/build'))
+  for key, name in [('TMPDIR', 'tmp'), ('TMP', 'tmp'), ('TEMP', 'tmp'),
+                    ('MPLCONFIGDIR', 'matplotlib'), ('XDG_CACHE_HOME', 'cache')]:
+    p = build / name
+    p.mkdir(parents=True, exist_ok=True)
+    os.environ[key] = str(p)
+  os.environ.setdefault('MPLBACKEND', 'Agg')
+  from scripts.benchmark_macos_gfp_scale import HeartbeatTicker
+  import numpy as np
+  from alphafold.common import protein
+  from alphafold.data import parsers, pipeline
+  from alphafold.model import config, data, model
+  label = args.label or f'gfp-{args.backend}-r{args.recycles}-s{args.subbatch}'
+  outdir = build / label
+  outdir.mkdir(exist_ok=True)
+  # Native compiler diagnostics bypass Python logging; retain their full stream.
+  native_stderr = open(outdir / 'native-stderr.log', 'ab')
+  native_stdout = open(outdir / 'native-stdout.log', 'ab')
+  saved_stderr = os.dup(2)
+  saved_stdout = os.dup(1)
+  os.dup2(native_stderr.fileno(), 2)
+  os.dup2(native_stdout.fileno(), 1)
+  inputs = build / 'gfp_inputs'
+  report = dict(backend=args.backend, recycles=args.recycles, seed=42,
+                sequence=GFP, model='model_3_ptm', template_free=True,
+                historical_input_identity='UNVERIFIED: historical MSA hash unavailable',
+                engineering_acceptance='NOT_VERIFIED',
+                storage_before={p: shutil.disk_usage(p)._asdict() for p in ('/', str(build))})
+  from scripts.native_thermal import thermal_state
+  report['thermal_state_start'] = thermal_state()
+  ticker = HeartbeatTicker('preparing')
+  ticker.start()
+  runner = None
+  def checkpoint():
+    path = outdir / ('input-inspection.json' if args.inspect_only else 'report.json')
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(report, indent=2))
+    tmp.replace(path)
+  try:
+    text = (inputs / args.msa_file).read_text()
+    msa = parsers.parse_a3m(text)
+    cfg = config.model_config('model_3_ptm')
+    cfg.data.common.num_recycle = args.recycles
+    cfg.model.num_recycle = args.recycles
+    cfg.model.embeddings_and_evoformer.template.enabled = False
+    units = 'CPU_AND_NE' if args.backend == 'ane' else 'CPU_AND_GPU'
+    subgraphs = ('evoformer_block_fused', 'extra_msa_pair_stack') if args.backend == 'c1' else None
+    raw = {**pipeline.make_sequence_features(GFP, 'GFP_238aa', len(GFP)),
+           **pipeline.make_msa_features([msa]),
+           **pipeline.make_empty_template_features(len(GFP))}
+    runner = model.RunModel(cfg, subbatch_size=args.subbatch,
+        use_coreml=args.backend != 'cpu', coreml_compute_units=units,
+        coreml_subgraphs=subgraphs, coreml_work_dir=str(outdir / 'coreml'))
+    start = time.perf_counter()
+    feat = runner.process_features(raw, random_seed=42)
+    report['process_features_s'] = time.perf_counter() - start
+    report.update(msa_raw_rows=len(msa.sequences), msa_unique_rows=int(raw['msa'].shape[0]),
+                  msa_file=args.msa_file,
+                  msa_sha256=hashlib.sha256(text.encode()).hexdigest(), masks={})
+    for name in ('msa_mask', 'extra_msa_mask'):
+      mask = np.asarray(feat[name])
+      report['masks'][name] = dict(shape=list(mask.shape), per_ensemble_recycle=[])
+      for item in mask.reshape((-1, *mask.shape[-2:])):
+        active = np.any(item != 0, axis=-1)
+        report['masks'][name]['per_ensemble_recycle'].append(dict(
+            active_rows=int(active.sum()), fully_masked_rows=int((~active).sum()),
+            active_indices=np.flatnonzero(active).tolist(),
+            fully_masked_columns=int(np.sum(~np.any(item != 0, axis=0)))))
+    report['settings'] = dict(max_extra_msa=cfg.data.common.max_extra_msa,
+        max_msa_clusters=cfg.data.eval.max_msa_clusters,
+        num_ensemble=cfg.data.eval.num_ensemble, subbatch=args.subbatch)
+    gates = dict(owner_sequence_238=len(GFP) == 238,
+                 query_matches=msa.sequences[0] == GFP,
+                 official_archive_verified=json.loads((inputs / 'params-receipt.json').read_text())[
+                     'archive_sha256'] == '36d4b0220f3c735f3296d301152b738c9776d16981d054845a68a1370b26cfe3',
+                 msa_masks_binary=all(np.all(np.isin(feat[k], [0, 1]))
+                                      for k in ('msa_mask', 'extra_msa_mask')))
+    report['gates'] = gates
+    if not all(gates.values()):
+      raise ValueError('Authentic input gate failed')
+    if args.inspect_only:
+      report['status'] = 'PASS'
+      checkpoint()
+      print(json.dumps({k: v for k, v in report.items() if k != 'masks'}, indent=2))
+      return 0
+    runner.params = data.get_model_haiku_params('model_3_ptm', str(inputs))
+    ticker.stage = 'compilation'
+    start = time.perf_counter()
+    rt = runner._coreml_runtime
+    if rt:
+      rt.prepare(runner.params, num_res=len(GFP), num_seq=feat['msa_feat'].shape[-3],
+                 num_extra_seq=feat['extra_msa'].shape[-2],
+                 num_evoformer_blocks=cfg.model.embeddings_and_evoformer.evoformer_num_block)
+      report['coreml_compile_stats'] = rt.compile_stats
+      if args.capture_fused_inputs:
+        original_call = rt.run_evoformer_block_fused
+        captured = [False]
+        def capture(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask):
+          result = original_call(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask)
+          if not captured[0]:
+            captured[0] = True
+            np.savez(outdir / 'first-evoformer-tensors.npz', msa_act=msa_act,
+                     msa_mask=msa_mask, pair_act=pair_act, pair_mask=pair_mask,
+                     msa_out=result[0], pair_out=result[1])
+          return result
+        rt.run_evoformer_block_fused = capture
+        report['cold_includes_first_tensor_capture'] = True
+      if args.capture_extra_inputs:
+        original_extra_call = rt.run_extra_msa_block_fused
+        extra_captured = [False]
+        def capture_extra(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask):
+          result = original_extra_call(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask)
+          if not extra_captured[0]:
+            extra_captured[0] = True
+            np.savez(outdir / 'first-extra-msa-tensors.npz', msa_act=msa_act,
+                     msa_mask=msa_mask, pair_act=pair_act, pair_mask=pair_mask,
+                     msa_out=result[0], pair_out=result[1])
+          return result
+        rt.run_extra_msa_block_fused = capture_extra
+        report['cold_includes_first_extra_tensor_capture'] = True
+    report['coreml_prepare_s'] = time.perf_counter() - start
+    if args.separate_jax_compile:
+      import jax
+      from alphafold.model import macos_coreml
+      ticker.stage = 'compilation'
+      start = time.perf_counter()
+      if rt:
+        generation = rt.preparation_generation
+        with macos_coreml.active_coreml_runtime(rt):
+          executable = runner._apply_coreml.lower(
+              runner.params, jax.random.PRNGKey(42), feat, generation).compile()
+        def apply_compiled(p, rng, batch, requested_generation):
+          if requested_generation != generation:
+            raise ValueError('Preparation changed after isolated AOT compilation')
+          return executable(p, rng, batch)
+        runner._apply_coreml = apply_compiled
+      else:
+        runner._apply_jax = runner._apply_jax.lower(
+            runner.params, jax.random.PRNGKey(42), feat).compile()
+      report['jax_compile_s'] = time.perf_counter() - start
+      report['cold_prediction_includes_jax_compilation'] = False
+    else:
+      report['cold_prediction_includes_jax_compilation'] = True
+    checkpoint()
+    ticker.stage = 'inference'
+    for temperature in ('cold', 'warm'):
+      start = time.perf_counter()
+      prediction = runner.predict(feat, random_seed=42)
+      report[temperature + '_predict_s'] = time.perf_counter() - start
+      report[temperature + '_mean_plddt'] = float(np.mean(prediction['plddt']))
+      report[temperature + '_ptm'] = float(prediction['ptm'])
+      checkpoint()
+      if temperature == 'cold':
+        np.savez(outdir / 'cold-prediction.npz', plddt=prediction['plddt'],
+                 positions=prediction['structure_module']['final_atom_positions'],
+                 atom_mask=prediction['structure_module']['final_atom_mask'])
+    np.savez(outdir / 'prediction.npz', plddt=prediction['plddt'],
+             positions=prediction['structure_module']['final_atom_positions'],
+             atom_mask=prediction['structure_module']['final_atom_mask'])
+    b = np.asarray(prediction['plddt'])[:, None] * np.asarray(
+        prediction['structure_module']['final_atom_mask'])
+    prot = protein.from_prediction(feat, prediction, b_factors=b)
+    (outdir / 'unrelaxed.pdb').write_text(protein.to_pdb(prot))
+    if rt:
+      report.update(compute_plans=rt.compute_plans, call_counts=rt.call_counts,
+                    fallback_counts=rt.fallback_counts,
+                    actual_ane_runtime_telemetry='UNAVAILABLE: compute plan is assignment evidence only')
+    report['status'] = 'OBSERVED_NOT_ACCEPTED'
+    return 0
+  except Exception as exc:
+    report.update(status='FAIL', error=repr(exc))
+    raise
+  finally:
+    ticker.stop()
+    report['thermal_state_end'] = thermal_state()
+    report['peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    report['storage_after'] = {p: shutil.disk_usage(p)._asdict() for p in ('/', str(build))}
+    if runner:
+      runner.close()
+    checkpoint()
+    sys.stderr.flush()
+    sys.stdout.flush()
+    os.dup2(saved_stderr, 2)
+    os.dup2(saved_stdout, 1)
+    os.close(saved_stderr)
+    os.close(saved_stdout)
+    native_stderr.close()
+    native_stdout.close()
+    print(outdir / ('input-inspection.json' if args.inspect_only else 'report.json'), flush=True)
+
+
+if __name__ == '__main__':
+  raise SystemExit(main())

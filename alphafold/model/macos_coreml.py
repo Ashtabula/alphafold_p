@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
 import os
 import pathlib
 import time
@@ -66,6 +67,22 @@ def _mil_linear_param(x, w, b=None):
   if b is not None:
     y = mb.add(x=y, y=b)
   return y
+
+
+def _mil_sdpa_with_all_masked_mean(query, key, value, attn_mask, key_mask):
+  """Match JAX's uniform softmax when every key is masked.
+
+  An additive finite mask preserves QK/pair-bias differences on empty rows.
+  JAX replaces every logit with the same constant there, so its context is
+  the unweighted mean of V (including nonzero padded activations).
+  """
+  context = mb.scaled_dot_product_attention(
+      query=query, key=key, value=value, attn_mask=attn_mask)
+  has_keys = mb.greater(
+      x=mb.reduce_sum(x=key_mask, axes=[-1], keep_dims=True),
+      y=np.float32(0.0))
+  mean_value = mb.reduce_mean(x=value, axes=[-2], keep_dims=True)
+  return mb.select(cond=has_keys, a=context, b=mean_value)
 
 
 def build_parameterized_pair_stack_coreml(
@@ -135,7 +152,8 @@ def build_parameterized_pair_stack_coreml(
     q = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=q_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     k = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=k_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     v = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=v_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
-    weighted = mb.scaled_dot_product_attention(query=q, key=k, value=v, attn_mask=attn_mask)
+    weighted = _mil_sdpa_with_all_masked_mean(
+        q, k, v, attn_mask, mb.expand_dims(x=pm, axes=[1, 2]))
     weighted = mb.reshape(x=mb.transpose(x=weighted, perm=[0, 2, 1, 3]), shape=[N, N, HD])
     gate = mb.sigmoid(x=_mil_linear_param(act, g_w, g_b))
     out = _mil_linear_param(mb.mul(x=weighted, y=gate), o_w, o_b)
@@ -309,7 +327,8 @@ def build_parameterized_msa_opm_coreml(
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = mb.scaled_dot_product_attention(query=qr, key=kr, value=vr, attn_mask=attn_mask_r)
+    wr = _mil_sdpa_with_all_masked_mean(
+        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -324,7 +343,8 @@ def build_parameterized_msa_opm_coreml(
     qc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_q_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
     kc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_k_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
     vc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_v_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
-    wc = mb.scaled_dot_product_attention(query=qc, key=kc, value=vc, attn_mask=m_bias_c)
+    wc = _mil_sdpa_with_all_masked_mean(
+        qc, kc, vc, m_bias_c, mb.expand_dims(x=mask_t, axes=[1, 2]))
     wc = mb.reshape(x=mb.transpose(x=wc, perm=[0, 2, 1, 3]), shape=[N, S, HD])
     gc_ = mb.sigmoid(x=_mil_linear_param(act_c, mc_g_w, mc_g_b))
     out_c = mb.transpose(x=_mil_linear_param(mb.mul(x=wc, y=gc_), mc_o_w, mc_o_b), perm=[1, 0, 2])
@@ -526,7 +546,8 @@ def build_parameterized_extra_msa_row_attn_coreml(
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = mb.scaled_dot_product_attention(query=qr, key=kr, value=vr, attn_mask=attn_mask_r)
+    wr = _mil_sdpa_with_all_masked_mean(
+        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa_out = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -594,7 +615,12 @@ def build_parameterized_extra_msa_col_global_attn_coreml(
         x=mb.sub(x=mask_b, y=np.float32(1.0)),
         y=np.float32(-SOFTMAX_MASK_VALUE),
     )
-    weights = mb.softmax(x=mb.add(x=logits, y=neg_mask), axis=-1)
+    # GlobalAttention replaces masked logits; additive bias is not equivalent
+    # on an entirely masked column with nonzero projection offsets.
+    masked_logits = mb.select(
+        cond=mb.not_equal(x=mask_b, y=np.float32(0.0)),
+        a=logits, b=np.float32(SOFTMAX_MASK_VALUE))
+    weights = mb.softmax(x=masked_logits, axis=-1)
     w_avg = mb.matmul(x=weights, y=v)
     w_avg_flat = mb.reshape(x=w_avg, shape=[B, 1, HD])
     gate = mb.sigmoid(x=_mil_linear_param(act, mc_g_w, mc_g_b))
@@ -1489,6 +1515,8 @@ class CoreMLHybridRuntime:
     self._extra_msa_chunk_seq: int = 0
     self._extra_msa_chunk_res: int = 0
     self._compiled_shapes: Optional[Tuple[int, int, int]] = None
+    self._preparation_key = None
+    self.preparation_generation = 0
     self.compute_plans: Dict[str, Dict[str, Any]] = {}
     self.compile_stats: Dict[str, Any] = {}
     self.call_counts: Dict[str, int] = {}
@@ -1509,15 +1537,29 @@ class CoreMLHybridRuntime:
       extra_msa_chunk_res: int = 64,
   ) -> Dict[str, Any]:
     """Compiles Core ML subgraphs for the given Haiku params and sequence length."""
-    if self._compiled_shapes == (num_res, num_seq, num_extra_seq) and (
-        self._models
-        or self._fused_pair_model is not None
-        or self._fused_msa_opm_model is not None
-        or self._fused_extra_row_model is not None
-    ):
+    # Shape alone cannot identify either constant-weight models or the extracted
+    # runtime weights. Hash contents rather than object identity: callers may
+    # replace same-shaped tensors, or mutate NumPy parameters in place.
+    digest = hashlib.sha256()
+    for module_name in sorted(params):
+      for name in sorted(params[module_name]):
+        value = np.ascontiguousarray(params[module_name][name])
+        metadata = (module_name, name, value.dtype.str, value.shape)
+        digest.update(repr(metadata).encode())
+        digest.update(memoryview(value).cast('B'))
+    preparation_key = (
+        digest.hexdigest(), num_res, num_seq, num_extra_seq,
+        evoformer_prefix, extra_msa_prefix, structure_prefix,
+        num_evoformer_blocks, extra_msa_chunk_seq, extra_msa_chunk_res,
+        tuple(self.enabled_subgraphs), self.compute_precision, self.compute_units,
+        self.inspect_first_layer_plan, str(self.work_dir),
+    )
+    if self._preparation_key == preparation_key:
       return self.compile_stats
 
     self.close()
+    self.compute_plans.clear()
+    self.preparation_generation += 1
     t0 = time.perf_counter()
     compiled_count = 0
     failed_subgraphs: List[str] = []
@@ -1819,6 +1861,8 @@ class CoreMLHybridRuntime:
 
     self._compiled_shapes = (num_res, num_seq, num_extra_seq)
     self.compile_stats = {
+        "parameter_sha256": digest.hexdigest(),
+        "preparation_generation": self.preparation_generation,
         "num_res": num_res,
         "num_seq": num_seq,
         "num_extra_seq": num_extra_seq,
@@ -1833,6 +1877,9 @@ class CoreMLHybridRuntime:
         "work_dir": str(self.work_dir),
         "failed_subgraphs": failed_subgraphs,
     }
+    # A partial failure must remain retryable, including at the same shape.
+    if not failed_subgraphs:
+      self._preparation_key = preparation_key
     return self.compile_stats
 
   def _shape_matches(
@@ -2145,6 +2192,7 @@ class CoreMLHybridRuntime:
     self._extra_msa_chunk_seq = 0
     self._extra_msa_chunk_res = 0
     self._compiled_shapes = None
+    self._preparation_key = None
 
 
 @contextlib.contextmanager
