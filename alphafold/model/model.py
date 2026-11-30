@@ -89,7 +89,7 @@ class RunModel:
       subbatch_size: Optional[int] = None,
       use_coreml: bool = False,
       coreml_precision: str = 'fp16',
-      coreml_compute_units: str = 'ALL',
+      coreml_compute_units: str = 'CPU_AND_GPU',
       coreml_subgraphs: Optional[Sequence[str]] = None,
       coreml_work_dir: Optional[str] = None,
   ):

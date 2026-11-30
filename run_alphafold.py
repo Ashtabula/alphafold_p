@@ -280,7 +280,7 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_enum(
     'coreml_compute_units',
-    'ALL',
+    'CPU_AND_GPU',
     ['ALL', 'CPU_AND_NE', 'CPU_AND_GPU', 'CPU_ONLY'],
     'Target Core ML compute units when --use_coreml is enabled.',
 )

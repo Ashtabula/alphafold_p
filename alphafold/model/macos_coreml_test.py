@@ -447,8 +447,8 @@ class MacOSPortTest(absltest.TestCase):
 
     ref_out = jax_runner.predict(proc_feat, random_seed=0)
 
-    work_dir = _test_coreml_work_dir("run_model_hybrid")
-    cml_runner = af_model.RunModel(
+    work_dir = _test_coreml_work_dir("run_model_hybrid_fused")
+    cml_fused_runner = af_model.RunModel(
         cfg,
         params=shared_params,
         subbatch_size=16,
@@ -457,9 +457,51 @@ class MacOSPortTest(absltest.TestCase):
         coreml_compute_units="CPU_ONLY",
         coreml_work_dir=str(work_dir),
     )
+    fused_out = cml_fused_runner.predict(proc_feat, random_seed=0)
+
+    # Confirm default fused Core ML Evoformer + Extra-MSA Pair Stack were invoked.
+    self.assertIsNotNone(cml_fused_runner._coreml_runtime)
+    fused_calls = cml_fused_runner._coreml_runtime.call_counts
+    self.assertEqual(
+        cml_fused_runner._coreml_runtime.compile_stats.get("compiled_models"),
+        2,
+    )
+    self.assertGreater(
+        fused_calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/fused_block", 0),
+        0,
+    )
+    self.assertGreater(
+        fused_calls.get("alphafold/alphafold_iteration/evoformer/extra_msa_stack/fused_pair_stack", 0),
+        0,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fused_out["plddt"]),
+        np.asarray(ref_out["plddt"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fused_out["structure_module"]["final_atom_positions"]),
+        np.asarray(ref_out["structure_module"]["final_atom_positions"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    cml_fused_runner.close()
+
+    # Also verify legacy per-op subgraph mode remains functional.
+    legacy_work_dir = _test_coreml_work_dir("run_model_hybrid_legacy")
+    cml_runner = af_model.RunModel(
+        cfg,
+        params=shared_params,
+        subbatch_size=16,
+        use_coreml=True,
+        coreml_precision="fp32",
+        coreml_compute_units="CPU_ONLY",
+        coreml_subgraphs=macos_coreml.CoreMLHybridRuntime.LEGACY_PER_OP_SUBGRAPHS,
+        coreml_work_dir=str(legacy_work_dir),
+    )
     hybrid_out = cml_runner.predict(proc_feat, random_seed=0)
 
-    # Confirm Core ML subgraphs were actually invoked during RunModel.predict.
     self.assertIsNotNone(cml_runner._coreml_runtime)
     calls = cml_runner._coreml_runtime.call_counts
     self.assertGreater(

@@ -1854,6 +1854,38 @@ class EvoformerIteration(hk.Module):
 
     msa_mask, pair_mask = masks['msa'], masks['pair']
 
+    rt = _get_active_coreml_runtime()
+    if (
+        rt is not None
+        and not is_training
+        and not hk.running_init()
+        and not self.is_extra_msa
+        and not c.outer_product_mean.first
+        and rt.has_fused_evoformer_block(self.module_name)
+    ):
+      layer_idx = layer_stack.current_layer_index()
+      if layer_idx is not None:
+        mod_path = self.module_name
+
+        def _evo_fused_cb(idx_np, msa_np, msa_m_np, pair_np, pair_m_np):
+          return rt.run_evoformer_block_fused(
+              mod_path, int(idx_np), msa_np, msa_m_np, pair_np, pair_m_np
+          )
+
+        msa_out, pair_out = jax.pure_callback(
+            _evo_fused_cb,
+            (
+                jax.ShapeDtypeStruct(msa_act.shape, msa_act.dtype),
+                jax.ShapeDtypeStruct(pair_act.shape, pair_act.dtype),
+            ),
+            layer_idx,
+            msa_act,
+            msa_mask,
+            pair_act,
+            pair_mask,
+        )
+        return {'msa': msa_out, 'pair': pair_out}
+
     dropout_wrapper_fn = functools.partial(
         dropout_wrapper, is_training=is_training, global_config=gc
     )
@@ -1915,6 +1947,30 @@ class EvoformerIteration(hk.Module):
           safe_key=next(sub_keys),
           output_act=pair_act,
       )
+
+    if (
+        rt is not None
+        and not is_training
+        and not hk.running_init()
+        and rt.has_fused_pair_stack(self.module_name)
+    ):
+      layer_idx = layer_stack.current_layer_index()
+      if layer_idx is not None:
+        mod_path = self.module_name
+
+        def _pair_fused_cb(idx_np, pair_np, pair_m_np):
+          return rt.run_pair_stack_fused(
+              mod_path, int(idx_np), pair_np, pair_m_np
+          )
+
+        pair_act = jax.pure_callback(
+            _pair_fused_cb,
+            jax.ShapeDtypeStruct(pair_act.shape, pair_act.dtype),
+            layer_idx,
+            pair_act,
+            pair_mask,
+        )
+        return {'msa': msa_act, 'pair': pair_act}
 
     pair_act = dropout_wrapper_fn(
         TriangleMultiplication(

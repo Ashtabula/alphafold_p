@@ -48,6 +48,437 @@ def _as_f32(arr: Any) -> np.ndarray:
   return np.asarray(arr, dtype=np.float32)
 
 
+def _as_c_f32(arr: Any) -> np.ndarray:
+  return np.array(arr, dtype=np.float32, copy=True, order="C")
+
+
+def _mil_layer_norm_last(x, scale, offset, eps: float = LAYER_NORM_EPS):
+  """Last-axis LayerNorm in Core ML MIL for runtime-parameterized GPU graphs."""
+  mean = mb.reduce_mean(x=x, axes=[-1], keep_dims=True)
+  diff = mb.sub(x=x, y=mean)
+  var = mb.reduce_mean(x=mb.mul(x=diff, y=diff), axes=[-1], keep_dims=True)
+  inv_std = mb.rsqrt(x=mb.add(x=var, y=np.float32(eps)))
+  return mb.add(x=mb.mul(x=mb.mul(x=diff, y=inv_std), y=scale), y=offset)
+
+
+def _mil_linear_param(x, w, b=None):
+  y = mb.matmul(x=x, y=w)
+  if b is not None:
+    y = mb.add(x=y, y=b)
+  return y
+
+
+def build_parameterized_pair_stack_coreml(
+    num_res: int,
+    c_z: int = 128,
+    c_hidden_tri_mul: int = 128,
+    c_hidden_tri_att: int = 32,
+    num_head: int = 4,
+    c_hidden_trans: int = 512,
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+) -> ct.models.MLModel:
+  """Compiles ONE runtime-parameterized Core ML MLProgram for the 5-op Pair Stack.
+
+  Fuses triangle_multiplication_outgoing, triangle_multiplication_incoming,
+  triangle_attention_starting_node, triangle_attention_ending_node, and
+  pair_transition into a single compiled model reused across all Evoformer and
+  Extra-MSA blocks (eliminating per-layer compilation and ANE bundle thrashing).
+  """
+  N = int(num_res)
+  C = int(c_z)
+  Cm = int(c_hidden_tri_mul)
+  H = int(num_head)
+  D = int(c_hidden_tri_att)
+  HD = H * D
+  Ct = int(c_hidden_trans)
+
+  def _tri_mul(
+      pair_act, mask_3d, outgoing: bool,
+      ln_s, ln_b, lp_w, lp_b, rp_w, rp_b, lg_w, lg_b, rg_w, rg_b,
+      cln_s, cln_b, op_w, op_b, gb_w, gb_b,
+  ):
+    act = _mil_layer_norm_last(pair_act, ln_s, ln_b)
+    input_act = act
+    left = mb.mul(x=mask_3d, y=_mil_linear_param(act, lp_w, lp_b))
+    right = mb.mul(x=mask_3d, y=_mil_linear_param(act, rp_w, rp_b))
+    left = mb.mul(x=left, y=mb.sigmoid(x=_mil_linear_param(act, lg_w, lg_b)))
+    right = mb.mul(x=right, y=mb.sigmoid(x=_mil_linear_param(act, rg_w, rg_b)))
+    if outgoing:
+      l_c = mb.transpose(x=left, perm=[2, 0, 1])
+      r_c = mb.transpose(x=right, perm=[2, 1, 0])
+    else:
+      l_c = mb.transpose(x=right, perm=[2, 1, 0])
+      r_c = mb.transpose(x=left, perm=[2, 0, 1])
+    prod = mb.matmul(x=l_c, y=r_c)
+    out = mb.transpose(x=prod, perm=[1, 2, 0])
+    out = _mil_layer_norm_last(out, cln_s, cln_b)
+    out = _mil_linear_param(out, op_w, op_b)
+    gate = mb.sigmoid(x=_mil_linear_param(input_act, gb_w, gb_b))
+    return mb.add(x=pair_act, y=mb.mul(x=out, y=gate))
+
+  def _tri_att(
+      pair_act, pair_mask, ending: bool,
+      qn_s, qn_b, fb_w, q_w, k_w, v_w, g_w, g_b, o_w, o_b,
+  ):
+    pa = mb.transpose(x=pair_act, perm=[1, 0, 2]) if ending else pair_act
+    pm = mb.transpose(x=pair_mask, perm=[1, 0]) if ending else pair_mask
+    act = _mil_layer_norm_last(pa, qn_s, qn_b)
+    nb_bias = mb.expand_dims(
+        x=mb.transpose(x=mb.matmul(x=act, y=fb_w), perm=[2, 0, 1]), axes=[0]
+    )
+    m_bias = mb.expand_dims(
+        x=mb.mul(x=mb.sub(x=pm, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
+        axes=[1, 2],
+    )
+    attn_mask = mb.add(x=m_bias, y=nb_bias)
+    q = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=q_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
+    k = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=k_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
+    v = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=v_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
+    weighted = mb.scaled_dot_product_attention(query=q, key=k, value=v, attn_mask=attn_mask)
+    weighted = mb.reshape(x=mb.transpose(x=weighted, perm=[0, 2, 1, 3]), shape=[N, N, HD])
+    gate = mb.sigmoid(x=_mil_linear_param(act, g_w, g_b))
+    out = _mil_linear_param(mb.mul(x=weighted, y=gate), o_w, o_b)
+    if ending:
+      out = mb.transpose(x=out, perm=[1, 0, 2])
+    return mb.add(x=pair_act, y=out)
+
+  def _pair_trans(pair_act, ln_s, ln_b, t1_w, t1_b, t2_w, t2_b):
+    act = _mil_layer_norm_last(pair_act, ln_s, ln_b)
+    act = mb.relu(x=_mil_linear_param(act, t1_w, t1_b))
+    act = _mil_linear_param(act, t2_w, t2_b)
+    return mb.add(x=pair_act, y=act)
+
+  specs = [
+      mb.TensorSpec(shape=(N, N, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(N, N), dtype=types.fp32),
+      # tmo
+      mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      # tmi
+      mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      # tas
+      mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, H), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(C, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(HD, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      # tae
+      mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, H), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(C, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, HD), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(HD, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      # pt
+      mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+      mb.TensorSpec(shape=(C, Ct), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Ct), dtype=types.fp32),
+      mb.TensorSpec(shape=(Ct, C), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, C), dtype=types.fp32),
+  ]
+
+  @mb.program(input_specs=specs, opset_version=ct.target.macOS15)
+  def prog(
+      pair_act, pair_mask,
+      tmo_ln_s, tmo_ln_b, tmo_lp_w, tmo_lp_b, tmo_rp_w, tmo_rp_b,
+      tmo_lg_w, tmo_lg_b, tmo_rg_w, tmo_rg_b, tmo_cln_s, tmo_cln_b,
+      tmo_op_w, tmo_op_b, tmo_gb_w, tmo_gb_b,
+      tmi_ln_s, tmi_ln_b, tmi_lp_w, tmi_lp_b, tmi_rp_w, tmi_rp_b,
+      tmi_lg_w, tmi_lg_b, tmi_rg_w, tmi_rg_b, tmi_cln_s, tmi_cln_b,
+      tmi_op_w, tmi_op_b, tmi_gb_w, tmi_gb_b,
+      tas_qn_s, tas_qn_b, tas_fb_w, tas_q_w, tas_k_w, tas_v_w, tas_g_w, tas_g_b, tas_o_w, tas_o_b,
+      tae_qn_s, tae_qn_b, tae_fb_w, tae_q_w, tae_k_w, tae_v_w, tae_g_w, tae_g_b, tae_o_w, tae_o_b,
+      pt_ln_s, pt_ln_b, pt_t1_w, pt_t1_b, pt_t2_w, pt_t2_b,
+  ):
+    mask_3d = mb.expand_dims(x=pair_mask, axes=[-1])
+    z = _tri_mul(
+        pair_act, mask_3d, True,
+        tmo_ln_s, tmo_ln_b, tmo_lp_w, tmo_lp_b, tmo_rp_w, tmo_rp_b,
+        tmo_lg_w, tmo_lg_b, tmo_rg_w, tmo_rg_b, tmo_cln_s, tmo_cln_b,
+        tmo_op_w, tmo_op_b, tmo_gb_w, tmo_gb_b,
+    )
+    z = _tri_mul(
+        z, mask_3d, False,
+        tmi_ln_s, tmi_ln_b, tmi_lp_w, tmi_lp_b, tmi_rp_w, tmi_rp_b,
+        tmi_lg_w, tmi_lg_b, tmi_rg_w, tmi_rg_b, tmi_cln_s, tmi_cln_b,
+        tmi_op_w, tmi_op_b, tmi_gb_w, tmi_gb_b,
+    )
+    z = _tri_att(
+        z, pair_mask, False,
+        tas_qn_s, tas_qn_b, tas_fb_w, tas_q_w, tas_k_w, tas_v_w,
+        tas_g_w, tas_g_b, tas_o_w, tas_o_b,
+    )
+    z = _tri_att(
+        z, pair_mask, True,
+        tae_qn_s, tae_qn_b, tae_fb_w, tae_q_w, tae_k_w, tae_v_w,
+        tae_g_w, tae_g_b, tae_o_w, tae_o_b,
+    )
+    z = _pair_trans(z, pt_ln_s, pt_ln_b, pt_t1_w, pt_t1_b, pt_t2_w, pt_t2_b)
+    return mb.identity(x=z, name="out")
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_parameterized_msa_opm_coreml(
+    num_seq: int,
+    num_res: int,
+    c_m: int = 256,
+    c_z: int = 128,
+    num_head: int = 8,
+    c_head: int = 32,
+    c_trans: int = 1024,
+    c_outer: int = 32,
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+) -> ct.models.MLModel:
+  """Compiles ONE runtime-parameterized Core ML MLProgram for MSA Stack + OPM."""
+  S = int(num_seq)
+  N = int(num_res)
+  Cm = int(c_m)
+  Cz = int(c_z)
+  H = int(num_head)
+  D = int(c_head)
+  HD = H * D
+  Ct = int(c_trans)
+  Co = int(c_outer)
+
+  specs = [
+      mb.TensorSpec(shape=(S, N, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(S, N), dtype=types.fp32),
+      mb.TensorSpec(shape=(N, N, Cz), dtype=types.fp32),
+      # MSARowAttentionWithPairBias
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(1, 1, Cz), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cz), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cz, H), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(HD, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      # MSAColumnAttention
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, HD), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, HD), dtype=types.fp32),
+      mb.TensorSpec(shape=(HD, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      # MSATransition
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, Ct), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Ct), dtype=types.fp32),
+      mb.TensorSpec(shape=(Ct, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      # OuterProductMean
+      mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cm), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, Co), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Co), dtype=types.fp32),
+      mb.TensorSpec(shape=(Cm, Co), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Co), dtype=types.fp32),
+      mb.TensorSpec(shape=(Co * Co, Cz), dtype=types.fp32), mb.TensorSpec(shape=(1, 1, Cz), dtype=types.fp32),
+  ]
+
+  @mb.program(input_specs=specs, opset_version=ct.target.macOS15)
+  def prog(
+      msa_act, msa_mask, pair_act,
+      mr_qn_s, mr_qn_b, mr_fn_s, mr_fn_b, mr_fb_w,
+      mr_q_w, mr_k_w, mr_v_w, mr_g_w, mr_g_b, mr_o_w, mr_o_b,
+      mc_qn_s, mc_qn_b,
+      mc_q_w, mc_k_w, mc_v_w, mc_g_w, mc_g_b, mc_o_w, mc_o_b,
+      mt_ln_s, mt_ln_b, mt_t1_w, mt_t1_b, mt_t2_w, mt_t2_b,
+      op_ln_s, op_ln_b, op_lp_w, op_lp_b, op_rp_w, op_rp_b, op_ow, op_ob,
+  ):
+    act = _mil_layer_norm_last(msa_act, mr_qn_s, mr_qn_b)
+    p_norm = _mil_layer_norm_last(pair_act, mr_fn_s, mr_fn_b)
+    nb_bias = mb.expand_dims(
+        x=mb.transpose(x=mb.matmul(x=p_norm, y=mr_fb_w), perm=[2, 0, 1]), axes=[0]
+    )
+    m_bias = mb.expand_dims(
+        x=mb.mul(x=mb.sub(x=msa_mask, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
+        axes=[1, 2],
+    )
+    attn_mask_r = mb.add(x=m_bias, y=nb_bias)
+    qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
+    kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
+    vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
+    wr = mb.scaled_dot_product_attention(query=qr, key=kr, value=vr, attn_mask=attn_mask_r)
+    wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
+    gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
+    msa = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
+
+    msa_t = mb.transpose(x=msa, perm=[1, 0, 2])
+    mask_t = mb.transpose(x=msa_mask, perm=[1, 0])
+    act_c = _mil_layer_norm_last(msa_t, mc_qn_s, mc_qn_b)
+    m_bias_c = mb.expand_dims(
+        x=mb.mul(x=mb.sub(x=mask_t, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
+        axes=[1, 2],
+    )
+    qc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_q_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
+    kc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_k_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
+    vc = mb.transpose(x=mb.reshape(x=mb.matmul(x=act_c, y=mc_v_w), shape=[N, S, H, D]), perm=[0, 2, 1, 3])
+    wc = mb.scaled_dot_product_attention(query=qc, key=kc, value=vc, attn_mask=m_bias_c)
+    wc = mb.reshape(x=mb.transpose(x=wc, perm=[0, 2, 1, 3]), shape=[N, S, HD])
+    gc_ = mb.sigmoid(x=_mil_linear_param(act_c, mc_g_w, mc_g_b))
+    out_c = mb.transpose(x=_mil_linear_param(mb.mul(x=wc, y=gc_), mc_o_w, mc_o_b), perm=[1, 0, 2])
+    msa = mb.add(x=msa, y=out_c)
+
+    act_t = _mil_layer_norm_last(msa, mt_ln_s, mt_ln_b)
+    act_t = mb.relu(x=_mil_linear_param(act_t, mt_t1_w, mt_t1_b))
+    msa = mb.add(x=msa, y=_mil_linear_param(act_t, mt_t2_w, mt_t2_b))
+
+    mask_3d = mb.expand_dims(x=msa_mask, axes=[-1])
+    act_o = _mil_layer_norm_last(msa, op_ln_s, op_ln_b)
+    left = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_lp_w, op_lp_b))
+    right = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_rp_w, op_rp_b))
+    left_mat = mb.reshape(x=mb.transpose(x=left, perm=[1, 2, 0]), shape=[N * Co, S])
+    right_mat = mb.reshape(x=right, shape=[S, N * Co])
+    outer = mb.matmul(x=left_mat, y=right_mat)
+    outer = mb.reshape(x=outer, shape=[N, Co, N, Co])
+    outer = mb.reshape(x=mb.transpose(x=outer, perm=[0, 2, 1, 3]), shape=[N, N, Co * Co])
+    opm = _mil_linear_param(outer, op_ow, op_ob)
+    norm = mb.matmul(x=mb.transpose(x=msa_mask, perm=[1, 0]), y=msa_mask)
+    norm = mb.expand_dims(x=mb.add(x=norm, y=np.float32(1e-3)), axes=[-1])
+    pair_out = mb.add(x=pair_act, y=mb.real_div(x=opm, y=norm))
+    return mb.identity(x=msa, name="msa_out"), mb.identity(x=pair_out, name="pair_out")
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def extract_pair_stack_weights(
+    layer_params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+) -> Dict[str, np.ndarray]:
+  """Extracts contiguous fp32 weight dict for build_parameterized_pair_stack_coreml."""
+  def g(sub: str) -> Mapping[str, Any]:
+    return _get_subparams(layer_params, prefix, sub)
+
+  def v11(x: Any) -> np.ndarray:
+    return _as_c_f32(x).reshape(1, 1, -1)
+
+  def pack_tm(tag: str, name: str) -> Dict[str, np.ndarray]:
+    return {
+        f"{tag}_ln_s": v11(g(f"{name}/layer_norm_input")["scale"]),
+        f"{tag}_ln_b": v11(g(f"{name}/layer_norm_input")["offset"]),
+        f"{tag}_lp_w": _as_c_f32(g(f"{name}/left_projection")["weights"]),
+        f"{tag}_lp_b": v11(g(f"{name}/left_projection")["bias"]),
+        f"{tag}_rp_w": _as_c_f32(g(f"{name}/right_projection")["weights"]),
+        f"{tag}_rp_b": v11(g(f"{name}/right_projection")["bias"]),
+        f"{tag}_lg_w": _as_c_f32(g(f"{name}/left_gate")["weights"]),
+        f"{tag}_lg_b": v11(g(f"{name}/left_gate")["bias"]),
+        f"{tag}_rg_w": _as_c_f32(g(f"{name}/right_gate")["weights"]),
+        f"{tag}_rg_b": v11(g(f"{name}/right_gate")["bias"]),
+        f"{tag}_cln_s": v11(g(f"{name}/center_layer_norm")["scale"]),
+        f"{tag}_cln_b": v11(g(f"{name}/center_layer_norm")["offset"]),
+        f"{tag}_op_w": _as_c_f32(g(f"{name}/output_projection")["weights"]),
+        f"{tag}_op_b": v11(g(f"{name}/output_projection")["bias"]),
+        f"{tag}_gb_w": _as_c_f32(g(f"{name}/gating_linear")["weights"]),
+        f"{tag}_gb_b": v11(g(f"{name}/gating_linear")["bias"]),
+    }
+
+  def pack_ta(tag: str, name: str) -> Dict[str, np.ndarray]:
+    att = g(f"{name}/attention")
+    c_in = att["query_w"].shape[0]
+    hd = att["query_w"].shape[1] * att["query_w"].shape[2]
+    return {
+        f"{tag}_qn_s": v11(g(f"{name}/query_norm")["scale"]),
+        f"{tag}_qn_b": v11(g(f"{name}/query_norm")["offset"]),
+        f"{tag}_fb_w": _as_c_f32(g(name)["feat_2d_weights"]),
+        f"{tag}_q_w": _as_c_f32(att["query_w"]).reshape(c_in, hd),
+        f"{tag}_k_w": _as_c_f32(att["key_w"]).reshape(c_in, hd),
+        f"{tag}_v_w": _as_c_f32(att["value_w"]).reshape(c_in, hd),
+        f"{tag}_g_w": _as_c_f32(att["gating_w"]).reshape(c_in, hd),
+        f"{tag}_g_b": v11(att["gating_b"]),
+        f"{tag}_o_w": _as_c_f32(att["output_w"]).reshape(hd, c_in),
+        f"{tag}_o_b": v11(att["output_b"]),
+    }
+
+  w: Dict[str, np.ndarray] = {}
+  w.update(pack_tm("tmo", "triangle_multiplication_outgoing"))
+  w.update(pack_tm("tmi", "triangle_multiplication_incoming"))
+  w.update(pack_ta("tas", "triangle_attention_starting_node"))
+  w.update(pack_ta("tae", "triangle_attention_ending_node"))
+  w.update({
+      "pt_ln_s": v11(g("pair_transition/input_layer_norm")["scale"]),
+      "pt_ln_b": v11(g("pair_transition/input_layer_norm")["offset"]),
+      "pt_t1_w": _as_c_f32(g("pair_transition/transition1")["weights"]),
+      "pt_t1_b": v11(g("pair_transition/transition1")["bias"]),
+      "pt_t2_w": _as_c_f32(g("pair_transition/transition2")["weights"]),
+      "pt_t2_b": v11(g("pair_transition/transition2")["bias"]),
+  })
+  return w
+
+
+def extract_msa_opm_weights(
+    layer_params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+) -> Dict[str, np.ndarray]:
+  """Extracts contiguous fp32 weight dict for build_parameterized_msa_opm_coreml."""
+  def g(sub: str) -> Mapping[str, Any]:
+    return _get_subparams(layer_params, prefix, sub)
+
+  def v11(x: Any) -> np.ndarray:
+    return _as_c_f32(x).reshape(1, 1, -1)
+
+  att_r = g("msa_row_attention_with_pair_bias/attention")
+  cm = att_r["query_w"].shape[0]
+  hd = att_r["query_w"].shape[1] * att_r["query_w"].shape[2]
+  att_c = g("msa_column_attention/attention")
+  op = g("outer_product_mean")
+  co = op["output_w"].shape[0]
+  cz = op["output_w"].shape[2]
+  return {
+      "mr_qn_s": v11(g("msa_row_attention_with_pair_bias/query_norm")["scale"]),
+      "mr_qn_b": v11(g("msa_row_attention_with_pair_bias/query_norm")["offset"]),
+      "mr_fn_s": v11(g("msa_row_attention_with_pair_bias/feat_2d_norm")["scale"]),
+      "mr_fn_b": v11(g("msa_row_attention_with_pair_bias/feat_2d_norm")["offset"]),
+      "mr_fb_w": _as_c_f32(g("msa_row_attention_with_pair_bias")["feat_2d_weights"]),
+      "mr_q_w": _as_c_f32(att_r["query_w"]).reshape(cm, hd),
+      "mr_k_w": _as_c_f32(att_r["key_w"]).reshape(cm, hd),
+      "mr_v_w": _as_c_f32(att_r["value_w"]).reshape(cm, hd),
+      "mr_g_w": _as_c_f32(att_r["gating_w"]).reshape(cm, hd),
+      "mr_g_b": v11(att_r["gating_b"]),
+      "mr_o_w": _as_c_f32(att_r["output_w"]).reshape(hd, cm),
+      "mr_o_b": v11(att_r["output_b"]),
+      "mc_qn_s": v11(g("msa_column_attention/query_norm")["scale"]),
+      "mc_qn_b": v11(g("msa_column_attention/query_norm")["offset"]),
+      "mc_q_w": _as_c_f32(att_c["query_w"]).reshape(cm, hd),
+      "mc_k_w": _as_c_f32(att_c["key_w"]).reshape(cm, hd),
+      "mc_v_w": _as_c_f32(att_c["value_w"]).reshape(cm, hd),
+      "mc_g_w": _as_c_f32(att_c["gating_w"]).reshape(cm, hd),
+      "mc_g_b": v11(att_c["gating_b"]),
+      "mc_o_w": _as_c_f32(att_c["output_w"]).reshape(hd, cm),
+      "mc_o_b": v11(att_c["output_b"]),
+      "mt_ln_s": v11(g("msa_transition/input_layer_norm")["scale"]),
+      "mt_ln_b": v11(g("msa_transition/input_layer_norm")["offset"]),
+      "mt_t1_w": _as_c_f32(g("msa_transition/transition1")["weights"]),
+      "mt_t1_b": v11(g("msa_transition/transition1")["bias"]),
+      "mt_t2_w": _as_c_f32(g("msa_transition/transition2")["weights"]),
+      "mt_t2_b": v11(g("msa_transition/transition2")["bias"]),
+      "op_ln_s": v11(g("outer_product_mean/layer_norm_input")["scale"]),
+      "op_ln_b": v11(g("outer_product_mean/layer_norm_input")["offset"]),
+      "op_lp_w": _as_c_f32(g("outer_product_mean/left_projection")["weights"]),
+      "op_lp_b": v11(g("outer_product_mean/left_projection")["bias"]),
+      "op_rp_w": _as_c_f32(g("outer_product_mean/right_projection")["weights"]),
+      "op_rp_b": v11(g("outer_product_mean/right_projection")["bias"]),
+      "op_ow": _as_c_f32(op["output_w"]).reshape(co * co, cz),
+      "op_ob": v11(op["output_b"]),
+  }
+
+
 def _get_subparams(
     params: Mapping[str, Mapping[str, Any]],
     prefix: str,
@@ -738,6 +1169,11 @@ class CoreMLHybridRuntime:
   """
 
   DEFAULT_SUBGRAPHS = (
+      "evoformer_block_fused",
+      "extra_msa_pair_stack",
+  )
+
+  LEGACY_PER_OP_SUBGRAPHS = (
       "pair_transition",
       "triangle_multiplication_outgoing",
       "triangle_multiplication_incoming",
@@ -747,7 +1183,7 @@ class CoreMLHybridRuntime:
   def __init__(
       self,
       precision: str = "fp16",
-      compute_units: str = "ALL",
+      compute_units: str = "CPU_AND_GPU",
       enabled_subgraphs: Sequence[str] = DEFAULT_SUBGRAPHS,
       work_dir: Optional[str | pathlib.Path] = None,
       inspect_first_layer_plan: bool = True,
@@ -765,6 +1201,10 @@ class CoreMLHybridRuntime:
     self.work_dir.mkdir(parents=True, exist_ok=True)
 
     self._models: Dict[Tuple[str, int], ct.models.MLModel] = {}
+    self._fused_pair_model: Optional[ct.models.MLModel] = None
+    self._fused_msa_opm_model: Optional[ct.models.MLModel] = None
+    self._pair_weights: Dict[Tuple[str, int], Dict[str, np.ndarray]] = {}
+    self._msa_opm_weights: Dict[Tuple[str, int], Dict[str, np.ndarray]] = {}
     self._compiled_shapes: Optional[Tuple[int, int]] = None
     self.compute_plans: Dict[str, Dict[str, Any]] = {}
     self.compile_stats: Dict[str, Any] = {}
@@ -777,11 +1217,14 @@ class CoreMLHybridRuntime:
       num_res: int,
       num_seq: int = 0,
       evoformer_prefix: str = "alphafold/alphafold_iteration/evoformer/evoformer_iteration",
+      extra_msa_prefix: str = "alphafold/alphafold_iteration/evoformer/extra_msa_stack",
       structure_prefix: str = "alphafold/alphafold_iteration/structure_module/fold_iteration",
       num_evoformer_blocks: Optional[int] = None,
   ) -> Dict[str, Any]:
     """Compiles Core ML subgraphs for the given Haiku params and sequence length."""
-    if self._compiled_shapes == (num_res, num_seq) and self._models:
+    if self._compiled_shapes == (num_res, num_seq) and (
+        self._models or self._fused_pair_model is not None or self._fused_msa_opm_model is not None
+    ):
       return self.compile_stats
 
     self.close()
@@ -798,73 +1241,166 @@ class CoreMLHybridRuntime:
       else:
         num_evoformer_blocks = 0
 
-    for layer_idx in range(num_evoformer_blocks):
-      layer_params = _slice_layer_params(params, evoformer_prefix, layer_idx)
+    # 1. Shared runtime-parameterized fused Evoformer Pair Stack + MSA/OPM Stack (only 2 models total!).
+    want_fused_evo = "evoformer_block_fused" in self.enabled_subgraphs
+    want_fused_pair = want_fused_evo or ("extra_msa_pair_stack" in self.enabled_subgraphs) or ("pair_stack_fused" in self.enabled_subgraphs)
 
-      if "pair_transition" in self.enabled_subgraphs:
-        mod_path = f"{evoformer_prefix}/pair_transition"
-        try:
-          mlm = build_transition_coreml(
-              layer_params,
-              mod_path,
-              (num_res, num_res),
-              compute_precision=self.compute_precision,
-              compute_units=self.compute_units,
-              ane_4d_layout=True,
+    if want_fused_pair and num_evoformer_blocks > 0:
+      try:
+        l0 = _slice_layer_params(params, evoformer_prefix, 0)
+        c_z = int(l0[f"{evoformer_prefix}/pair_transition/input_layer_norm"]["scale"].shape[-1])
+        c_trans = int(l0[f"{evoformer_prefix}/pair_transition/transition1"]["weights"].shape[-1])
+        c_tri_mul = int(l0[f"{evoformer_prefix}/triangle_multiplication_outgoing/left_projection"]["weights"].shape[-1])
+        ta_qw = l0[f"{evoformer_prefix}/triangle_attention_starting_node/attention"]["query_w"]
+        ta_heads, ta_dim = int(ta_qw.shape[1]), int(ta_qw.shape[2])
+
+        self._fused_pair_model = build_parameterized_pair_stack_coreml(
+            num_res=num_res,
+            c_z=c_z,
+            c_hidden_tri_mul=c_tri_mul,
+            c_hidden_tri_att=ta_dim,
+            num_head=ta_heads,
+            c_hidden_trans=c_trans,
+            compute_precision=self.compute_precision,
+            compute_units=self.compute_units,
+        )
+        compiled_count += 1
+        if self.inspect_first_layer_plan:
+          self.compute_plans["evoformer_pair_stack_fused"] = inspect_compute_plan(
+              self._fused_pair_model,
+              self.work_dir,
+              f"hybrid_fused_pair_stack_n{num_res}_{self.precision_name}",
+              self.compute_units,
           )
-          self._models[(mod_path, layer_idx)] = mlm
-          compiled_count += 1
-          if self.inspect_first_layer_plan and layer_idx == 0:
-            self.compute_plans["pair_transition"] = inspect_compute_plan(
-                mlm, self.work_dir, f"hybrid_pair_transition_n{num_res}", self.compute_units
-            )
-        except Exception as exc:
-          failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+        for layer_idx in range(num_evoformer_blocks):
+          lp = _slice_layer_params(params, evoformer_prefix, layer_idx)
+          self._pair_weights[(evoformer_prefix, layer_idx)] = extract_pair_stack_weights(lp, evoformer_prefix)
+        if "extra_msa_pair_stack" in self.enabled_subgraphs:
+          extra_probe = f"{extra_msa_prefix}/pair_transition/input_layer_norm"
+          if extra_probe in params and "scale" in params[extra_probe]:
+            num_extra = int(params[extra_probe]["scale"].shape[0])
+            for layer_idx in range(num_extra):
+              lp = _slice_layer_params(params, extra_msa_prefix, layer_idx)
+              self._pair_weights[(extra_msa_prefix, layer_idx)] = extract_pair_stack_weights(lp, extra_msa_prefix)
+      except Exception as exc:
+        self._fused_pair_model = None
+        self._pair_weights.clear()
+        failed_subgraphs.append(f"evoformer_pair_stack_fused: {exc!r}")
 
-      for tri_name, eq in (
-          ("triangle_multiplication_outgoing", "ikc,jkc->ijc"),
-          ("triangle_multiplication_incoming", "kjc,kic->ijc"),
-      ):
-        if tri_name in self.enabled_subgraphs:
-          mod_path = f"{evoformer_prefix}/{tri_name}"
+    if want_fused_evo and num_evoformer_blocks > 0 and num_seq > 0 and self._fused_pair_model is not None:
+      try:
+        l0 = _slice_layer_params(params, evoformer_prefix, 0)
+        att_r = l0[f"{evoformer_prefix}/msa_row_attention_with_pair_bias/attention"]
+        c_m = int(att_r["query_w"].shape[0])
+        num_head = int(att_r["query_w"].shape[1])
+        c_head = int(att_r["query_w"].shape[2])
+        c_z = int(l0[f"{evoformer_prefix}/msa_row_attention_with_pair_bias/feat_2d_norm"]["scale"].shape[-1])
+        c_trans = int(l0[f"{evoformer_prefix}/msa_transition/transition1"]["weights"].shape[-1])
+        c_outer = int(l0[f"{evoformer_prefix}/outer_product_mean"]["output_w"].shape[0])
+
+        self._fused_msa_opm_model = build_parameterized_msa_opm_coreml(
+            num_seq=num_seq,
+            num_res=num_res,
+            c_m=c_m,
+            c_z=c_z,
+            num_head=num_head,
+            c_head=c_head,
+            c_trans=c_trans,
+            c_outer=c_outer,
+            compute_precision=self.compute_precision,
+            compute_units=self.compute_units,
+        )
+        compiled_count += 1
+        if self.inspect_first_layer_plan:
+          self.compute_plans["evoformer_msa_opm_fused"] = inspect_compute_plan(
+              self._fused_msa_opm_model,
+              self.work_dir,
+              f"hybrid_fused_msa_opm_s{num_seq}_n{num_res}_{self.precision_name}",
+              self.compute_units,
+          )
+        for layer_idx in range(num_evoformer_blocks):
+          lp = _slice_layer_params(params, evoformer_prefix, layer_idx)
+          self._msa_opm_weights[(evoformer_prefix, layer_idx)] = extract_msa_opm_weights(lp, evoformer_prefix)
+      except Exception as exc:
+        self._fused_msa_opm_model = None
+        self._msa_opm_weights.clear()
+        failed_subgraphs.append(f"evoformer_msa_opm_fused: {exc!r}")
+
+    # 2. Optional legacy per-layer subgraphs (only compiled if explicitly requested in enabled_subgraphs).
+    legacy_evo_tags = (
+        "pair_transition",
+        "triangle_multiplication_outgoing",
+        "triangle_multiplication_incoming",
+        "msa_row_attention_with_pair_bias",
+    )
+    if any(tag in self.enabled_subgraphs for tag in legacy_evo_tags):
+      for layer_idx in range(num_evoformer_blocks):
+        layer_params = _slice_layer_params(params, evoformer_prefix, layer_idx)
+
+        if "pair_transition" in self.enabled_subgraphs:
+          mod_path = f"{evoformer_prefix}/pair_transition"
           try:
-            mlm = build_triangle_mult_coreml(
+            mlm = build_transition_coreml(
                 layer_params,
                 mod_path,
-                num_res,
-                equation=eq,
+                (num_res, num_res),
                 compute_precision=self.compute_precision,
                 compute_units=self.compute_units,
+                ane_4d_layout=True,
             )
             self._models[(mod_path, layer_idx)] = mlm
             compiled_count += 1
             if self.inspect_first_layer_plan and layer_idx == 0:
-              self.compute_plans[tri_name] = inspect_compute_plan(
-                  mlm, self.work_dir, f"hybrid_{tri_name}_n{num_res}", self.compute_units
+              self.compute_plans["pair_transition"] = inspect_compute_plan(
+                  mlm, self.work_dir, f"hybrid_pair_transition_n{num_res}", self.compute_units
               )
           except Exception as exc:
             failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
 
-      if "msa_row_attention_with_pair_bias" in self.enabled_subgraphs and num_seq > 0:
-        mod_path = f"{evoformer_prefix}/msa_row_attention_with_pair_bias"
-        try:
-          mlm = build_msa_row_attention_coreml(
-              layer_params,
-              mod_path,
-              num_seq,
-              num_res,
-              compute_precision=self.compute_precision,
-              compute_units=self.compute_units,
-              ane_4d_layout=True,
-          )
-          self._models[(mod_path, layer_idx)] = mlm
-          compiled_count += 1
-          if self.inspect_first_layer_plan and layer_idx == 0:
-            self.compute_plans["msa_row_attention_with_pair_bias"] = inspect_compute_plan(
-                mlm, self.work_dir, f"hybrid_msa_row_attn_n{num_res}_s{num_seq}", self.compute_units
+        for tri_name, eq in (
+            ("triangle_multiplication_outgoing", "ikc,jkc->ijc"),
+            ("triangle_multiplication_incoming", "kjc,kic->ijc"),
+        ):
+          if tri_name in self.enabled_subgraphs:
+            mod_path = f"{evoformer_prefix}/{tri_name}"
+            try:
+              mlm = build_triangle_mult_coreml(
+                  layer_params,
+                  mod_path,
+                  num_res,
+                  equation=eq,
+                  compute_precision=self.compute_precision,
+                  compute_units=self.compute_units,
+              )
+              self._models[(mod_path, layer_idx)] = mlm
+              compiled_count += 1
+              if self.inspect_first_layer_plan and layer_idx == 0:
+                self.compute_plans[tri_name] = inspect_compute_plan(
+                    mlm, self.work_dir, f"hybrid_{tri_name}_n{num_res}", self.compute_units
+                )
+            except Exception as exc:
+              failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+
+        if "msa_row_attention_with_pair_bias" in self.enabled_subgraphs and num_seq > 0:
+          mod_path = f"{evoformer_prefix}/msa_row_attention_with_pair_bias"
+          try:
+            mlm = build_msa_row_attention_coreml(
+                layer_params,
+                mod_path,
+                num_seq,
+                num_res,
+                compute_precision=self.compute_precision,
+                compute_units=self.compute_units,
+                ane_4d_layout=True,
             )
-        except Exception as exc:
-          failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+            self._models[(mod_path, layer_idx)] = mlm
+            compiled_count += 1
+            if self.inspect_first_layer_plan and layer_idx == 0:
+              self.compute_plans["msa_row_attention_with_pair_bias"] = inspect_compute_plan(
+                  mlm, self.work_dir, f"hybrid_msa_row_attn_n{num_res}_s{num_seq}", self.compute_units
+              )
+          except Exception as exc:
+            failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
 
     # StructureModule FoldIteration Transition MLP (weights shared across all 8 iterations!).
     if "structure_transition" in self.enabled_subgraphs:
@@ -896,10 +1432,79 @@ class CoreMLHybridRuntime:
         "compile_seconds": round(time.perf_counter() - t0, 3),
         "precision": self.precision_name,
         "compute_units": self.compute_units_name,
+        "enabled_subgraphs": list(self.enabled_subgraphs),
         "work_dir": str(self.work_dir),
         "failed_subgraphs": failed_subgraphs,
     }
     return self.compile_stats
+
+  def has_fused_evoformer_block(self, module_path: str) -> bool:
+    return (
+        self._fused_msa_opm_model is not None
+        and self._fused_pair_model is not None
+        and (module_path, 0) in self._msa_opm_weights
+        and (module_path, 0) in self._pair_weights
+    )
+
+  def has_fused_pair_stack(self, module_path: str) -> bool:
+    return (
+        self._fused_pair_model is not None
+        and (module_path, 0) in self._pair_weights
+    )
+
+  def run_evoformer_block_fused(
+      self,
+      module_path: str,
+      layer_idx: int,
+      msa_act: np.ndarray,
+      msa_mask: np.ndarray,
+      pair_act: np.ndarray,
+      pair_mask: np.ndarray,
+  ) -> Tuple[np.ndarray, np.ndarray]:
+    """Runs full Evoformer block (MSA stack + OPM + Pair stack) via 2 shared Core ML models."""
+    idx = int(layer_idx)
+    feed_msa = {
+        "msa_act": _as_c_f32(msa_act),
+        "msa_mask": _as_c_f32(msa_mask),
+        "pair_act": _as_c_f32(pair_act),
+    }
+    feed_msa.update(self._msa_opm_weights[(module_path, idx)])
+    out_msa = self._fused_msa_opm_model.predict(feed_msa)
+
+    feed_pair = {
+        "pair_act": _as_c_f32(out_msa["pair_out"]),
+        "pair_mask": _as_c_f32(pair_mask),
+    }
+    feed_pair.update(self._pair_weights[(module_path, idx)])
+    out_pair = self._fused_pair_model.predict(feed_pair)
+
+    self.call_counts[f"{module_path}/fused_block"] = (
+        self.call_counts.get(f"{module_path}/fused_block", 0) + 1
+    )
+    return (
+        np.array(out_msa["msa_out"], dtype=msa_act.dtype, copy=True, order="C"),
+        np.array(out_pair["out"], dtype=pair_act.dtype, copy=True, order="C"),
+    )
+
+  def run_pair_stack_fused(
+      self,
+      module_path: str,
+      layer_idx: int,
+      pair_act: np.ndarray,
+      pair_mask: np.ndarray,
+  ) -> np.ndarray:
+    """Runs fused 5-op Pair Stack via shared parameterized Core ML model."""
+    idx = int(layer_idx)
+    feed_pair = {
+        "pair_act": _as_c_f32(pair_act),
+        "pair_mask": _as_c_f32(pair_mask),
+    }
+    feed_pair.update(self._pair_weights[(module_path, idx)])
+    out_pair = self._fused_pair_model.predict(feed_pair)
+    self.call_counts[f"{module_path}/fused_pair_stack"] = (
+        self.call_counts.get(f"{module_path}/fused_pair_stack", 0) + 1
+    )
+    return np.array(out_pair["out"], dtype=pair_act.dtype, copy=True, order="C")
 
   def has_subgraph(self, module_path: str, layer_idx: Optional[int] = None) -> bool:
     if layer_idx is None:
@@ -957,6 +1562,10 @@ class CoreMLHybridRuntime:
   def close(self) -> None:
     """Releases compiled Core ML model references to free unified memory."""
     self._models.clear()
+    self._fused_pair_model = None
+    self._fused_msa_opm_model = None
+    self._pair_weights.clear()
+    self._msa_opm_weights.clear()
     self._compiled_shapes = None
 
 

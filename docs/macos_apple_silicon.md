@@ -112,3 +112,28 @@ Full AlphaFold 2 genetic databases (`full_dbs`, ~2.6 TB) and `reduced_dbs` (~600
      --use_gpu_relax=false
    ```
    - `XLA_PYTHON_CLIENT_PREALLOCATE=false` is recommended so JAX releases intermediate buffers cleanly across sequential models within 16 GB unified memory.
+
+## 5. Genuine Pretrained GFP (238 aa) Folding & 2-Model Parameterized Core ML GPU Acceleration
+
+### 5.1 Genuine Pretrained GFP Folding (`model_3_ptm`, 341-seq ColabFold MSA, Template-Free)
+
+Using official AlphaFold 2 pretrained weights (`alphafold_params_2022-12-06.tar`, SHA256 `36d4b0220f3c735f3296d301152b738c9776d16981d054845a68a1370b26cfe3`) and a 353-sequence (341 deduplicated) ColabFold MMseqs2 MSA on Apple M4 (16 GB unified memory):
+
+- **Full 4-recycle (`num_recycle=3`) JAX CPU (`subbatch_size=16`, OpenMM CPU AMBER relaxation)**:
+  - `predict_and_compile`: `653.126 s`, `relax`: `5.820 s` (`0` residue violations), peak RSS: `4,432.45 MiB` (~4.33 GiB).
+  - Quality: mean pLDDT `95.403` (median `98.095`, core 6–229 mean `97.434`, `92.44% > 90`), exact **11-strand β-barrel** detected with chromophore `S65-Y66-G67` inside barrel interior (`2.898 Å` from barrel centroid vs `14.014 Å` mean barrel radius).
+  - Experimental crystal reference comparisons:
+    - `1GFL` (chain A, 230/238 aligned, `99.13%` identity, `96.64%` coverage): C-alpha RMSD **`0.4712 Å`** (core 6–229: `0.3850 Å`), TM-score **`0.9603`** (norm pred) / **`0.9935`** (norm ref).
+    - `1W7S` (chain A, 227/238 aligned, `99.56%` identity, `95.38%` coverage): C-alpha RMSD **`0.4385 Å`** (core 6–229: `0.3349 Å`), TM-score **`0.9488`** / **`0.9946`**.
+    - `1EMA` (chain A, 221/238 aligned, `99.55%` identity, `92.86%` coverage, cyclized `CRO` at 65–67): C-alpha RMSD **`0.3464 Å`** (core 6–229: `0.3167 Å`), TM-score **`0.9252`** / **`0.9962`**.
+
+### 5.2 2-Model Parameterized Core ML GPU Fused Evoformer Hybrid (`--use_coreml=true`)
+
+Replacing Cycle 2's 145 per-layer constant-weight Core ML models (which suffered `52.2 s` compile overhead and ANE E5 bundle cache thrashing) with **2 runtime-parameterized Core ML `mlprogram` models** (`evoformer_msa_opm_fused` + `evoformer_pair_stack_fused`, targeting `CPU_AND_GPU` with `mb.scaled_dot_product_attention`, shared across all 48 Evoformer blocks and 4 Extra-MSA Pair-Stack blocks, preserving exact Haiku weights and automatic JAX CPU fallback):
+
+- **Isolated fresh-subprocess real GFP (`model_3_ptm`, `num_recycle=0`, `N_res=238`, 341-seq MSA)**:
+  - JAX CPU baseline (`subbatch_size=4`): cold `209.880 s`, warm `205.334 s`, peak RSS `3,125.30 MiB`, pLDDT `92.225`, `1GFL` Cα RMSD `0.6884 Å`.
+  - Optimized JAX CPU (`subbatch_size=16`): cold `180.251 s` (`1.16x`), warm `173.986 s` (`1.18x`), peak RSS `3,211.91 MiB`, pLDDT `92.225`, `1GFL` Cα RMSD `0.6884 Å`.
+  - **2-Model Core ML GPU Hybrid (`subbatch_size=16`, `fp16`, `CPU_AND_GPU`)**: Core ML compile **`2.323 s`** (2 models), cold `38.522 s` (`40.844 s` incl. Core ML compile, **`5.14x`** over baseline), warm **`32.582 s`** (**`6.30x`** over baseline, **`5.34x`** over optimized JAX CPU), peak RSS `4,354.97 MiB` (4.25 GiB), `MLComputePlan` **100% `MLGPUComputeDevice`** (`236/236` pair ops, `163/163` MSA+OPM ops, `cost_share=1.0`, `0` fallbacks), pLDDT `92.225`, `1GFL` Cα RMSD `0.6883 Å`.
+- **Full 4-recycle (`num_recycle=3`) real GFP (`model_3_ptm`, `subbatch_size=16`, `fp16`, `CPU_AND_GPU`)**:
+  - Core ML compile **`2.355 s`** (2 models), cold `138.455 s` (`140.810 s` incl. compile, **`4.64x`** real end-to-end speedup over `653.126 s` JAX CPU), warm **`129.458 s`** (~2.16 min), peak RSS `4,811.06 MiB` (4.70 GiB), mean pLDDT **`95.404`**, pTM **`0.8954`**, 11 β-strands, `1GFL` Cα RMSD **`0.4600 Å`** / TM **`0.9606`** (`0.9938` ref), `1EMA` Cα RMSD **`0.3430 Å`** / TM **`0.9962`** (ref).
