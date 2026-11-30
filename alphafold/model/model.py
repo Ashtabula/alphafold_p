@@ -14,7 +14,9 @@
 
 """Code for constructing the model."""
 
-from typing import Any, Mapping, Optional
+import copy
+import sys
+from typing import Any, Mapping, Optional, Sequence
 
 from absl import logging
 from alphafold.common import confidence
@@ -26,6 +28,14 @@ import jax
 from jax import tree
 import ml_collections
 import numpy as np
+
+if sys.platform == 'darwin':
+  try:
+    from alphafold.model import macos_coreml as _macos_coreml
+  except Exception:  # pylint: disable=broad-except
+    _macos_coreml = None
+else:
+  _macos_coreml = None
 
 
 def get_confidence_metrics(
@@ -76,10 +86,38 @@ class RunModel:
       self,
       config: ml_collections.ConfigDict,
       params: Optional[Mapping[str, Mapping[str, jax.Array]]] = None,
+      subbatch_size: Optional[int] = None,
+      use_coreml: bool = False,
+      coreml_precision: str = 'fp16',
+      coreml_compute_units: str = 'ALL',
+      coreml_subgraphs: Optional[Sequence[str]] = None,
+      coreml_work_dir: Optional[str] = None,
   ):
-    self.config = config
+    self.config = copy.deepcopy(config)
+    if subbatch_size is not None:
+      self.config.model.global_config.subbatch_size = int(subbatch_size)
     self.params = params
-    self.multimer_mode = config.model.global_config.multimer_mode
+    self.multimer_mode = self.config.model.global_config.multimer_mode
+    self.use_coreml = bool(use_coreml)
+    self._coreml_runtime = None
+    if self.use_coreml and not self.multimer_mode:
+      if _macos_coreml is not None:
+        subgraphs = (
+            tuple(coreml_subgraphs)
+            if coreml_subgraphs is not None
+            else _macos_coreml.CoreMLHybridRuntime.DEFAULT_SUBGRAPHS
+        )
+        self._coreml_runtime = _macos_coreml.CoreMLHybridRuntime(
+            precision=coreml_precision,
+            compute_units=coreml_compute_units,
+            enabled_subgraphs=subgraphs,
+            work_dir=coreml_work_dir,
+        )
+      else:
+        logging.warning(
+            'use_coreml=True requested, but macos_coreml is unavailable on '
+            'this platform; falling back to JAX CPU.'
+        )
 
     if self.multimer_mode:
 
@@ -100,6 +138,12 @@ class RunModel:
 
     self.apply = jax.jit(hk.transform(_forward_fn).apply)
     self.init = jax.jit(hk.transform(_forward_fn).init)
+
+  def close(self) -> None:
+    """Releases Core ML models and parameter references to free memory."""
+    if self._coreml_runtime is not None:
+      self._coreml_runtime.close()
+    self.params = None
 
   def init_params(self, feat: features.FeatureDict, random_seed: int = 0):
     """Initializes the model parameters.
@@ -171,7 +215,31 @@ class RunModel:
         'Running predict with shape(feat) = %s',
         tree.map(lambda x: x.shape, feat),
     )
-    result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+    if self._coreml_runtime is not None and _macos_coreml is not None:
+      try:
+        seq_mask = feat.get('seq_mask')
+        msa_feat = feat.get('msa_feat')
+        num_res = int(seq_mask.shape[-1]) if seq_mask is not None else 0
+        num_seq = int(msa_feat.shape[-3]) if (msa_feat is not None and msa_feat.ndim >= 3) else 0
+        if num_res > 0:
+          self._coreml_runtime.prepare(
+              self.params,
+              num_res=num_res,
+              num_seq=num_seq,
+              num_evoformer_blocks=int(
+                  self.config.model.embeddings_and_evoformer.evoformer_num_block
+              ),
+          )
+        with _macos_coreml.active_coreml_runtime(self._coreml_runtime):
+          result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+      except Exception as exc:  # pylint: disable=broad-except
+        logging.warning(
+            'Core ML hybrid execution failed (%r); falling back to JAX CPU.',
+            exc,
+        )
+        result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
+    else:
+      result = self.apply(self.params, jax.random.PRNGKey(random_seed), feat)
 
     # This block is to ensure benchmark timings are accurate. Some blocking is
     # already happening when computing get_confidence_metrics, and this ensures

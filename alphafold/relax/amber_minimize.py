@@ -76,6 +76,29 @@ def _add_restraints(
   system.addForce(force)
 
 
+def select_openmm_platform(use_gpu: bool) -> openmm.Platform:
+  """Selects an available OpenMM platform, supporting macOS without CUDA."""
+  available = {
+      openmm.Platform.getPlatform(i).getName()
+      for i in range(openmm.Platform.getNumPlatforms())
+  }
+  if not use_gpu:
+    return openmm.Platform.getPlatformByName("CPU")
+  for candidate in ("CUDA", "Metal", "OpenCL"):
+    if candidate in available:
+      if candidate != "CUDA":
+        logging.info(
+            "OpenMM CUDA platform unavailable; using %s GPU platform.",
+            candidate,
+        )
+      return openmm.Platform.getPlatformByName(candidate)
+  logging.warning(
+      "No OpenMM GPU platform available (found %s); falling back to CPU.",
+      sorted(available),
+  )
+  return openmm.Platform.getPlatformByName("CPU")
+
+
 def _openmm_minimize(
     pdb_str: str,
     max_iterations: int,
@@ -97,7 +120,7 @@ def _openmm_minimize(
     _add_restraints(system, pdb, stiffness, restraint_set, exclude_residues)
 
   integrator = openmm.LangevinIntegrator(0, 0.01, 0.0)
-  platform = openmm.Platform.getPlatformByName("CUDA" if use_gpu else "CPU")
+  platform = select_openmm_platform(use_gpu=use_gpu)
   simulation = openmm_app.Simulation(pdb.topology, system, integrator, platform)
   simulation.context.setPositions(pdb.positions)
 

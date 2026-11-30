@@ -31,27 +31,34 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "absl-py==1.0.0",
-    "biopython==1.79",
-    "dm-haiku==0.0.12",
-    "docker==5.0.0",
-    "jax==0.4.26",
-    "matplotlib==3.8.0",
-    "ml-collections==0.1.0",
-    "numpy==1.24.3",
-    "openmm[cuda12]==8.2.0",
-    "pdbfixer==1.12.0",
-    "tensorflow-cpu==2.16.1",
+    "absl-py>=1.0.0",
+    "biopython==1.79; sys_platform != 'darwin'",
+    "biopython>=1.83; sys_platform == 'darwin'",
+    "dm-haiku>=0.0.12",
+    "docker>=5.0.0",
+    "jax==0.4.26; sys_platform != 'darwin'",
+    "jax>=0.4.26,<0.5.0; sys_platform == 'darwin'",
+    "matplotlib>=3.8.0",
+    "ml-collections>=0.1.0",
+    "numpy==1.24.3; sys_platform != 'darwin' and python_version < '3.12'",
+    "numpy>=1.26,<2.0; sys_platform == 'darwin' or python_version >= '3.12'",
+    "openmm[cuda12]==8.2.0; sys_platform == 'linux'",
+    "openmm>=8.2.0; sys_platform != 'linux'",
+    "pdbfixer>=1.10",
+    "tensorflow-cpu==2.16.1; sys_platform != 'darwin'",
+    "tensorflow>=2.16.1,<2.19; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
 test = ["pytest<8.5.0"]
+macos = ["coremltools>=8.0", "psutil", "scipy"]
 
 [project.urls]
 Homepage = "https://github.com/deepmind/alphafold"

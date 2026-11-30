@@ -132,6 +132,117 @@ class RunAlphafoldTest(parameterized.TestCase):
         if line.startswith('ATOM'):
           self.assertEqual(line[61:66], '42.00')
 
+  def test_sequential_model_loading_releases_each_model(self):
+    data_pipeline_mock = mock.Mock()
+    amber_relaxer_mock = mock.Mock()
+    data_pipeline_mock.process.return_value = {}
+
+    active_models = []
+    closed_models = []
+
+    def _make_factory(name: str, score: float):
+      def _factory():
+        self.assertEmpty(
+            active_models,
+            f'Expected previous model to be released before loading {name}.',
+        )
+        active_models.append(name)
+        m = mock.Mock()
+        m.multimer_mode = False
+        m.process_features.return_value = {
+            'aatype': np.zeros((12, 10), dtype=np.int32),
+            'residue_index': np.tile(np.arange(10, dtype=np.int32)[None], (12, 1)),
+        }
+        m.predict.return_value = {
+            'structure_module': {
+                'final_atom_positions': np.zeros((10, 37, 3)),
+                'final_atom_mask': np.ones((10, 37)),
+            },
+            'predicted_lddt': {'logits': np.ones((10, 50))},
+            'plddt': np.ones(10) * score,
+            'ranking_confidence': score,
+        }
+
+        def _close():
+          active_models.remove(name)
+          closed_models.append(name)
+
+        m.close.side_effect = _close
+        return m
+
+      return _factory
+
+    out_dir = self.create_tempdir().full_path
+    fasta_path = os.path.join(out_dir, 'target.fasta')
+    with open(fasta_path, 'wt') as f:
+      f.write('>A\nAAAAAAAAAA')
+
+    run_alphafold.predict_structure(
+        fasta_path=fasta_path,
+        fasta_name='seq_test',
+        output_dir_base=out_dir,
+        data_pipeline=data_pipeline_mock,
+        model_runners={
+            'model_1': _make_factory('model_1', 70.0),
+            'model_2': _make_factory('model_2', 85.0),
+        },
+        amber_relaxer=amber_relaxer_mock,
+        benchmark=False,
+        random_seed=0,
+        models_to_relax=run_alphafold.ModelsToRelax.NONE,
+        model_type='Monomer',
+    )
+
+    self.assertEmpty(active_models)
+    self.assertEqual(closed_models, ['model_1', 'model_2'])
+    target_dir = os.path.join(out_dir, 'seq_test')
+    self.assertTrue(os.path.exists(os.path.join(target_dir, 'unrelaxed_model_1.pdb')))
+    self.assertTrue(os.path.exists(os.path.join(target_dir, 'unrelaxed_model_2.pdb')))
+    self.assertTrue(os.path.exists(os.path.join(target_dir, 'ranked_0.pdb')))
+
+  def test_precomputed_msa_template_optional_pipeline_without_dbs(self):
+    from alphafold.data import pipeline
+    from alphafold.model import config as af_config
+    from alphafold.model import model as af_model
+
+    tmp_dir = self.create_tempdir().full_path
+    fasta_path = os.path.join(tmp_dir, 'synth.fasta')
+    msa_dir = os.path.join(tmp_dir, 'msas')
+    os.makedirs(msa_dir, exist_ok=True)
+    seq = 'ACDEFGHIKLMNPQRS'
+    with open(fasta_path, 'wt') as f:
+      f.write(f'>synth\n{seq}\n')
+    with open(os.path.join(msa_dir, 'msa.a3m'), 'wt') as f:
+      f.write(f'>query\n{seq}\n>homolog1\nACDEFGHIKLMNPQRA\n')
+
+    # No external MSA binaries, no 600 GB+ local databases, no templates.
+    dp = pipeline.DataPipeline(
+        jackhmmer_binary_path=None,
+        hhblits_binary_path=None,
+        uniref90_database_path=None,
+        mgnify_database_path=None,
+        bfd_database_path=None,
+        uniref30_database_path=None,
+        small_bfd_database_path=None,
+        template_searcher=None,
+        template_featurizer=None,
+        use_small_bfd=True,
+        use_precomputed_msas=True,
+    )
+    feats = dp.process(input_fasta_path=fasta_path, msa_output_dir=msa_dir)
+    self.assertEqual(int(feats['num_alignments'][0]), 2)
+    self.assertEqual(feats['template_domain_names'].shape[0], 0)
+
+    # Verify both template-enabled (model_1) and template-free (model_3) configs accept features.
+    for model_name in ('model_1', 'model_3'):
+      cfg = af_config.model_config(model_name)
+      cfg.data.common.num_recycle = 0
+      cfg.data.eval.max_msa_clusters = 8
+      cfg.data.common.max_extra_msa = 8
+      runner = af_model.RunModel(cfg, subbatch_size=16, use_coreml=False)
+      proc = runner.process_features(feats, random_seed=0)
+      self.assertEqual(proc['aatype'].shape[-1], len(seq))
+
 
 if __name__ == '__main__':
   absltest.main()

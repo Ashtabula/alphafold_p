@@ -15,6 +15,7 @@
 """Modules and utilities for the structure module."""
 
 import functools
+import sys
 from typing import Dict
 from alphafold.common import residue_constants
 from alphafold.model import all_atom
@@ -28,6 +29,14 @@ import jax
 import jax.numpy as jnp
 import ml_collections
 import numpy as np
+
+if sys.platform == 'darwin':
+  try:
+    from alphafold.model import macos_coreml as _macos_coreml
+  except Exception:  # pylint: disable=broad-except
+    _macos_coreml = None
+else:
+  _macos_coreml = None
 
 
 def squared_difference(x, y):
@@ -353,22 +362,41 @@ class FoldIteration(hk.Module):
     final_init = 'zeros' if self.global_config.zero_init else 'linear'
 
     # Transition
-    input_act = act
-    for i in range(c.num_layer_in_transition):
-      init = 'relu' if i < c.num_layer_in_transition - 1 else final_init
-      act = common_modules.Linear(
-          c.num_channel, initializer=init, name='transition'
+    rt = (
+        _macos_coreml.get_active_coreml_runtime()
+        if _macos_coreml is not None
+        else None
+    )
+    sm_trans_key = f'{self.module_name}/transition'
+    if (
+        rt is not None
+        and not is_training
+        and not hk.running_init()
+        and rt.has_subgraph(sm_trans_key)
+    ):
+      _ = next(sub_keys)
+      act = jax.pure_callback(
+          lambda x: rt.run_structure_transition(sm_trans_key, x),
+          jax.ShapeDtypeStruct(act.shape, act.dtype),
+          act,
+      )
+    else:
+      input_act = act
+      for i in range(c.num_layer_in_transition):
+        init = 'relu' if i < c.num_layer_in_transition - 1 else final_init
+        act = common_modules.Linear(
+            c.num_channel, initializer=init, name='transition'
+        )(act)
+        if i < c.num_layer_in_transition - 1:
+          act = jax.nn.relu(act)
+      act += input_act
+      act = safe_dropout_fn(act, next(sub_keys))
+      act = common_modules.LayerNorm(
+          axis=[-1],
+          create_scale=True,
+          create_offset=True,
+          name='transition_layer_norm',
       )(act)
-      if i < c.num_layer_in_transition - 1:
-        act = jax.nn.relu(act)
-    act += input_act
-    act = safe_dropout_fn(act, next(sub_keys))
-    act = common_modules.LayerNorm(
-        axis=[-1],
-        create_scale=True,
-        create_offset=True,
-        name='transition_layer_norm',
-    )(act)
 
     if update_affine:
       # This block corresponds to

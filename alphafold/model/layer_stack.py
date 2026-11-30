@@ -16,6 +16,7 @@
 
 import collections
 import contextlib
+import contextvars
 import functools
 import inspect
 from typing import Any, Callable, Optional, Tuple, Union
@@ -23,6 +24,15 @@ from typing import Any, Callable, Optional, Tuple, Union
 import haiku as hk
 import jax
 import jax.numpy as jnp
+
+_CURRENT_LAYER_INDEX: contextvars.ContextVar[Optional[jnp.ndarray]] = (
+    contextvars.ContextVar('alphafold_layer_stack_index', default=None)
+)
+
+
+def current_layer_index() -> Optional[jnp.ndarray]:
+  """Returns the traced scan layer index inside an active LayerStack apply."""
+  return _CURRENT_LAYER_INDEX.get()
 
 LayerStackCarry = collections.namedtuple('LayerStackCarry', ['x', 'rng'])
 LayerStackScanned = collections.namedtuple(
@@ -147,13 +157,17 @@ class _LayerStack(hk.Module):
           )
           return next_getter(sliced_value)
 
-        with hk.experimental.custom_getter(getter):
-          if rng is None:
-            out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
-          else:
-            rng, rng_ = jax.random.split(rng)
-            with hk.with_rng(rng_):
+        token = _CURRENT_LAYER_INDEX.set(scanned.i)
+        try:
+          with hk.experimental.custom_getter(getter):
+            if rng is None:
               out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
+            else:
+              rng, rng_ = jax.random.split(rng)
+              with hk.with_rng(rng_):
+                out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
+        finally:
+          _CURRENT_LAYER_INDEX.reset(token)
         return LayerStackCarry(x=out_x, rng=rng), z
 
       carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())

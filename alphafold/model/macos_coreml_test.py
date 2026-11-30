@@ -1,0 +1,498 @@
+# Copyright 2026 AlphaFold macOS Apple Silicon Port
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for native macOS port and Core ML subgraph parity."""
+
+import os
+import pathlib
+import sys
+
+from absl.testing import absltest
+from alphafold.model import config as af_config
+from alphafold.model import folding
+from alphafold.model import model as af_model
+from alphafold.model import modules
+from alphafold.relax import amber_minimize
+import haiku as hk
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+if sys.platform == "darwin":
+  import coremltools as ct
+  from alphafold.model import macos_coreml
+
+
+def _test_coreml_work_dir(subdir: str) -> pathlib.Path:
+  base = os.environ.get("LOOP_BUILD_ROOT")
+  if not base:
+    base = str(pathlib.Path(__file__).resolve().parents[2] / ".loop" / "runtime")
+  p = pathlib.Path(base) / "coreml_test_artifacts" / subdir
+  p.mkdir(parents=True, exist_ok=True)
+  return p
+
+
+class MacOSPortTest(absltest.TestCase):
+
+  def test_openmm_platform_selection_no_cuda_crash(self):
+    cpu_plat = amber_minimize.select_openmm_platform(use_gpu=False)
+    self.assertEqual(cpu_plat.getName(), "CPU")
+    gpu_plat = amber_minimize.select_openmm_platform(use_gpu=True)
+    self.assertIn(gpu_plat.getName(), ("CUDA", "Metal", "OpenCL", "CPU"))
+
+  def test_coreml_transition_and_triangle_outgoing_incoming_parity(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML parity tests require macOS.")
+
+    cfg = af_config.model_config("model_1")
+    gc = cfg.model.global_config
+    evo_cfg = cfg.model.embeddings_and_evoformer.evoformer
+    rng = np.random.default_rng(123)
+    key = jax.random.PRNGKey(0)
+    n_res, c_z = 16, 32
+
+    pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32)
+    mask_np = np.ones((n_res, n_res), dtype=np.float32)
+    x_4d = np.ascontiguousarray(np.transpose(pair_np, (2, 0, 1))[None, ...])
+    m_4d = mask_np[None, None, :, :]
+    work_dir = _test_coreml_work_dir("tri_and_trans")
+
+    # 1. Pair Transition parity (fp32) + MLComputePlan check (fp16)
+    def _pt(x, m):
+      return modules.Transition(evo_cfg.pair_transition, gc, name="pair_transition")(
+          x, m, is_training=False
+      )
+
+    pt_fn = hk.transform(_pt)
+    pt_params = pt_fn.init(key, jnp.asarray(pair_np), jnp.asarray(mask_np))
+    pt_mut = hk.data_structures.to_mutable_dict(pt_params)
+    pt_mut["pair_transition/transition2"]["weights"] = jnp.asarray(
+        rng.standard_normal(pt_mut["pair_transition/transition2"]["weights"].shape).astype(np.float32) * 0.1
+    )
+    pt_params = hk.data_structures.to_immutable_dict(pt_mut)
+    ref_pt = np.asarray(pt_fn.apply(pt_params, key, jnp.asarray(pair_np), jnp.asarray(mask_np)))
+
+    ml_pt = macos_coreml.build_transition_coreml(
+        pt_params,
+        "pair_transition",
+        (n_res, n_res),
+        compute_precision=ct.precision.FLOAT32,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+        ane_4d_layout=True,
+    )
+    out_pt = np.transpose(ml_pt.predict({"x": x_4d})["out"][0], (1, 2, 0))
+    np.testing.assert_allclose(out_pt, ref_pt, rtol=1e-3, atol=1e-4)
+
+    ml_pt_fp16 = macos_coreml.build_transition_coreml(
+        pt_params,
+        "pair_transition",
+        (n_res, n_res),
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.ALL,
+        ane_4d_layout=True,
+    )
+    plan_pt = macos_coreml.inspect_compute_plan(
+        ml_pt_fp16, work_dir, "pair_transition_fp16", ct.ComputeUnit.ALL
+    )
+    self.assertGreater(plan_pt["total_ops"], 0)
+    self.assertTrue(plan_pt["device_op_counts"])
+
+    # 2. TriangleMultiplication Outgoing (ikc,jkc->ijc) & Incoming (kjc,kic->ijc) parity
+    for tri_name, tri_cfg in (
+        ("tri_out", evo_cfg.triangle_multiplication_outgoing),
+        ("tri_in", evo_cfg.triangle_multiplication_incoming),
+    ):
+      def _tri(x, m, _cfg=tri_cfg, _name=tri_name):
+        return modules.TriangleMultiplication(_cfg, gc, name=_name)(
+            x, m, is_training=False
+        )
+
+      tri_fn = hk.transform(_tri)
+      tri_params = tri_fn.init(key, jnp.asarray(pair_np), jnp.asarray(mask_np))
+      tri_mut = hk.data_structures.to_mutable_dict(tri_params)
+      for k in tri_mut:
+        if "output_projection" in k or "gating_linear" in k:
+          tri_mut[k]["weights"] = jnp.asarray(
+              rng.standard_normal(tri_mut[k]["weights"].shape).astype(np.float32) * 0.1
+          )
+      tri_params = hk.data_structures.to_immutable_dict(tri_mut)
+      ref_tri = np.asarray(tri_fn.apply(tri_params, key, jnp.asarray(pair_np), jnp.asarray(mask_np)))
+
+      ml_tri = macos_coreml.build_triangle_mult_coreml(
+          tri_params,
+          tri_name,
+          n_res,
+          equation=tri_cfg.equation,
+          compute_precision=ct.precision.FLOAT32,
+          compute_units=ct.ComputeUnit.CPU_ONLY,
+      )
+      out_tri = np.transpose(
+          ml_tri.predict({"pair_act": x_4d, "pair_mask": m_4d})["out"][0],
+          (1, 2, 0),
+      )
+      np.testing.assert_allclose(out_tri, ref_tri, rtol=1e-3, atol=1e-4)
+
+      ml_tri_fp16 = macos_coreml.build_triangle_mult_coreml(
+          tri_params,
+          tri_name,
+          n_res,
+          equation=tri_cfg.equation,
+          compute_precision=ct.precision.FLOAT16,
+          compute_units=ct.ComputeUnit.ALL,
+      )
+      plan_tri = macos_coreml.inspect_compute_plan(
+          ml_tri_fp16, work_dir, f"{tri_name}_fp16", ct.ComputeUnit.ALL
+      )
+      self.assertGreater(plan_tri["total_ops"], 0)
+      self.assertTrue(plan_tri["device_op_counts"])
+
+  def test_coreml_4d_attention_parity_and_compute_plan(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML parity tests require macOS.")
+
+    cfg = af_config.model_config("model_1")
+    gc = cfg.model.global_config
+    evo_cfg = cfg.model.embeddings_and_evoformer.evoformer
+    rng = np.random.default_rng(456)
+    key = jax.random.PRNGKey(1)
+    n_seq, n_res, c_m, c_z = 8, 16, 64, 32
+
+    msa_np = rng.standard_normal((n_seq, n_res, c_m)).astype(np.float32)
+    msa_mask_np = np.ones((n_seq, n_res), dtype=np.float32)
+    pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32)
+    pair_mask_np = np.ones((n_res, n_res), dtype=np.float32)
+    work_dir = _test_coreml_work_dir("attention_4d")
+
+    # 1. MSARowAttentionWithPairBias (4D NCHW)
+    def _msa_row(a, m, p):
+      return modules.MSARowAttentionWithPairBias(
+          evo_cfg.msa_row_attention_with_pair_bias, gc, name="msa_row_attn"
+      )(a, m, p, is_training=False)
+
+    msa_fn = hk.transform(_msa_row)
+    msa_params = msa_fn.init(
+        key, jnp.asarray(msa_np), jnp.asarray(msa_mask_np), jnp.asarray(pair_np)
+    )
+    msa_mut = hk.data_structures.to_mutable_dict(msa_params)
+    msa_mut["msa_row_attn/attention"]["output_w"] = jnp.asarray(
+        rng.standard_normal(msa_mut["msa_row_attn/attention"]["output_w"].shape).astype(np.float32) * 0.1
+    )
+    msa_params = hk.data_structures.to_immutable_dict(msa_mut)
+    ref_msa = np.asarray(
+        msa_fn.apply(msa_params, key, jnp.asarray(msa_np), jnp.asarray(msa_mask_np), jnp.asarray(pair_np))
+    )
+
+    ml_msa = macos_coreml.build_msa_row_attention_coreml(
+        msa_params,
+        "msa_row_attn",
+        n_seq,
+        n_res,
+        compute_precision=ct.precision.FLOAT32,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+        ane_4d_layout=True,
+    )
+    msa_4d = np.ascontiguousarray(np.transpose(msa_np, (2, 0, 1))[None, ...])
+    msa_m_4d = np.ascontiguousarray(msa_mask_np[None, None, :, :])
+    pair_4d = np.ascontiguousarray(np.transpose(pair_np, (2, 0, 1))[None, ...])
+    out_msa = np.transpose(
+        ml_msa.predict({"msa_act": msa_4d, "msa_mask": msa_m_4d, "pair_act": pair_4d})["out"][0],
+        (1, 2, 0),
+    )
+    np.testing.assert_allclose(out_msa, ref_msa, rtol=1e-3, atol=1e-4)
+
+    ml_msa_fp16 = macos_coreml.build_msa_row_attention_coreml(
+        msa_params,
+        "msa_row_attn",
+        n_seq,
+        n_res,
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.ALL,
+        ane_4d_layout=True,
+    )
+    plan_msa = macos_coreml.inspect_compute_plan(
+        ml_msa_fp16, work_dir, "msa_row_attn_4d_fp16", ct.ComputeUnit.ALL
+    )
+    self.assertGreater(plan_msa["total_ops"], 0)
+    self.assertTrue(plan_msa["device_op_counts"])
+
+    # 2. TriangleAttention (starting_node per_row & ending_node per_column)
+    pair_m_4d = np.ascontiguousarray(pair_mask_np[None, None, :, :])
+    for ta_name, ta_cfg in (
+        ("tri_attn_start", evo_cfg.triangle_attention_starting_node),
+        ("tri_attn_end", evo_cfg.triangle_attention_ending_node),
+    ):
+      def _ta(p, m, _cfg=ta_cfg, _name=ta_name):
+        return modules.TriangleAttention(_cfg, gc, name=_name)(p, m, is_training=False)
+
+      ta_fn = hk.transform(_ta)
+      ta_params = ta_fn.init(key, jnp.asarray(pair_np), jnp.asarray(pair_mask_np))
+      ta_mut = hk.data_structures.to_mutable_dict(ta_params)
+      ta_mut[f"{ta_name}/attention"]["output_w"] = jnp.asarray(
+          rng.standard_normal(ta_mut[f"{ta_name}/attention"]["output_w"].shape).astype(np.float32) * 0.1
+      )
+      ta_params = hk.data_structures.to_immutable_dict(ta_mut)
+      ref_ta = np.asarray(ta_fn.apply(ta_params, key, jnp.asarray(pair_np), jnp.asarray(pair_mask_np)))
+
+      ml_ta = macos_coreml.build_triangle_attention_coreml(
+          ta_params,
+          ta_name,
+          n_res,
+          orientation=ta_cfg.orientation,
+          compute_precision=ct.precision.FLOAT32,
+          compute_units=ct.ComputeUnit.CPU_ONLY,
+      )
+      out_ta = np.transpose(
+          ml_ta.predict({"pair_act": pair_4d, "pair_mask": pair_m_4d})["out"][0],
+          (1, 2, 0),
+      )
+      np.testing.assert_allclose(out_ta, ref_ta, rtol=1e-3, atol=1e-4)
+
+      ml_ta_fp16 = macos_coreml.build_triangle_attention_coreml(
+          ta_params,
+          ta_name,
+          n_res,
+          orientation=ta_cfg.orientation,
+          compute_precision=ct.precision.FLOAT16,
+          compute_units=ct.ComputeUnit.ALL,
+      )
+      plan_ta = macos_coreml.inspect_compute_plan(
+          ml_ta_fp16, work_dir, f"{ta_name}_4d_fp16", ct.ComputeUnit.ALL
+      )
+      self.assertGreater(plan_ta["total_ops"], 0)
+      self.assertTrue(plan_ta["device_op_counts"])
+
+  def test_coreml_structure_module_subgraphs_parity_and_compute_plan(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML parity tests require macOS.")
+
+    cfg = af_config.model_config("model_1")
+    gc = cfg.model.global_config
+    sm_cfg = cfg.model.heads.structure_module
+    rng = np.random.default_rng(789)
+    key = jax.random.PRNGKey(2)
+    n_res, c_s, c_z = 24, sm_cfg.num_channel, 128
+
+    single_np = rng.standard_normal((n_res, c_s)).astype(np.float32)
+    pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32)
+    seq_mask_np = np.ones((n_res, 1), dtype=np.float32)
+    affine_np = np.tile(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_res, 1))
+    aatype_np = rng.integers(0, 20, size=(n_res,), dtype=np.int32)
+    work_dir = _test_coreml_work_dir("structure_subgraphs")
+
+    # Initialize a real FoldIteration to obtain exact Haiku parameter names/shapes.
+    def _fold_iter(act, pair, mask, affine, aatype):
+      mod = folding.FoldIteration(sm_cfg, gc, name="fold_iteration")
+      return mod(
+          activations={"act": act, "affine": affine},
+          sequence_mask=mask,
+          update_affine=True,
+          is_training=False,
+          initial_act=act,
+          static_feat_2d=pair,
+          aatype=aatype,
+      )
+
+    fi_fn = hk.transform(_fold_iter)
+    fi_params = fi_fn.init(
+        key,
+        jnp.asarray(single_np),
+        jnp.asarray(pair_np),
+        jnp.asarray(seq_mask_np),
+        jnp.asarray(affine_np),
+        jnp.asarray(aatype_np),
+    )
+    fi_mut = hk.data_structures.to_mutable_dict(fi_params)
+    # Give zero-initialized final transition layer non-zero weights for parity test.
+    fi_mut["fold_iteration/transition_2"]["weights"] = jnp.asarray(
+        rng.standard_normal(fi_mut["fold_iteration/transition_2"]["weights"].shape).astype(np.float32) * 0.05
+    )
+    fi_params = hk.data_structures.to_immutable_dict(fi_mut)
+
+    # 1. StructureModule Transition MLP reference in JAX vs Core ML
+    def _ref_sm_transition(x):
+      p = fi_params
+      h = x
+      for lname in ("transition", "transition_1", "transition_2"):
+        w = p[f"fold_iteration/{lname}"]["weights"]
+        b = p[f"fold_iteration/{lname}"]["bias"]
+        h = h @ w + b
+        if lname != "transition_2":
+          h = jax.nn.relu(h)
+      h = h + x
+      ln = p["fold_iteration/transition_layer_norm"]
+      mean = jnp.mean(h, axis=-1, keepdims=True)
+      var = jnp.mean(jnp.square(h - mean), axis=-1, keepdims=True)
+      return (h - mean) * jax.lax.rsqrt(var + 1e-5) * ln["scale"] + ln["offset"]
+
+    ref_sm_trans = np.asarray(_ref_sm_transition(jnp.asarray(single_np)))
+    ml_sm_trans = macos_coreml.build_structure_transition_coreml(
+        fi_params,
+        "fold_iteration",
+        n_res,
+        num_layers=sm_cfg.num_layer_in_transition,
+        compute_precision=ct.precision.FLOAT32,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+    )
+    s_4d = np.ascontiguousarray(single_np.T[None, :, None, :])
+    out_sm_trans = ml_sm_trans.predict({"x": s_4d})["out"][0, :, 0, :].T
+    np.testing.assert_allclose(out_sm_trans, ref_sm_trans, rtol=1e-3, atol=1e-4)
+
+    ml_sm_trans_fp16 = macos_coreml.build_structure_transition_coreml(
+        fi_params,
+        "fold_iteration",
+        n_res,
+        num_layers=sm_cfg.num_layer_in_transition,
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.ALL,
+    )
+    plan_sm = macos_coreml.inspect_compute_plan(
+        ml_sm_trans_fp16, work_dir, "structure_transition_fp16", ct.ComputeUnit.ALL
+    )
+    self.assertGreater(plan_sm["total_ops"], 0)
+    self.assertTrue(plan_sm["device_op_counts"])
+
+    # 2. IPA projections reference vs Core ML
+    ipa_prefix = "fold_iteration/invariant_point_attention"
+    ref_1d = np.concatenate(
+        [
+            single_np @ np.asarray(fi_params[f"{ipa_prefix}/{k}"]["weights"])
+            + np.asarray(fi_params[f"{ipa_prefix}/{k}"]["bias"])
+            for k in ("q_scalar", "kv_scalar", "q_point_local", "kv_point_local")
+        ],
+        axis=-1,
+    )
+    ref_2d = (
+        pair_np @ np.asarray(fi_params[f"{ipa_prefix}/attention_2d"]["weights"])
+        + np.asarray(fi_params[f"{ipa_prefix}/attention_2d"]["bias"])
+    )
+
+    ml_ipa = macos_coreml.build_ipa_projections_coreml(
+        fi_params,
+        ipa_prefix,
+        n_res,
+        compute_precision=ct.precision.FLOAT32,
+        compute_units=ct.ComputeUnit.CPU_ONLY,
+    )
+    pair_4d = np.ascontiguousarray(np.transpose(pair_np, (2, 0, 1))[None, ...])
+    ipa_out = ml_ipa.predict({"inputs_1d": s_4d, "inputs_2d": pair_4d})
+    out_1d = ipa_out["proj_1d"][0, :, 0, :].T
+    out_2d = np.transpose(ipa_out["attn_2d"][0], (1, 2, 0))
+    np.testing.assert_allclose(out_1d, ref_1d, rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(out_2d, ref_2d, rtol=1e-3, atol=1e-4)
+
+    ml_ipa_fp16 = macos_coreml.build_ipa_projections_coreml(
+        fi_params,
+        ipa_prefix,
+        n_res,
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.ALL,
+    )
+    plan_ipa = macos_coreml.inspect_compute_plan(
+        ml_ipa_fp16, work_dir, "ipa_projections_fp16", ct.ComputeUnit.ALL
+    )
+    self.assertGreater(plan_ipa["total_ops"], 0)
+    self.assertTrue(plan_ipa["device_op_counts"])
+
+  def test_run_model_end_to_end_coreml_hybrid_parity(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML RunModel hybrid test requires macOS.")
+
+    from alphafold.data import pipeline as af_pipeline
+
+    cfg = af_config.model_config("model_3")
+    cfg.data.common.num_recycle = 0
+    cfg.model.num_recycle = 0
+    cfg.data.eval.max_msa_clusters = 8
+    cfg.data.common.max_extra_msa = 8
+    cfg.model.embeddings_and_evoformer.evoformer_num_block = 2
+    cfg.model.embeddings_and_evoformer.extra_msa_stack_num_block = 1
+
+    n_res = 16
+    seq = "ACDEFGHIKLMNPQRS"  # Pure synthetic 16-aa alphabet string
+    seq_feats = af_pipeline.make_sequence_features(seq, "synthetic_test", n_res)
+    from alphafold.data import parsers
+    msa_feats = af_pipeline.make_msa_features([
+        parsers.Msa(sequences=[seq], deletion_matrix=[[0] * n_res], descriptions=["q"])
+    ])
+    raw_feat = {**seq_feats, **msa_feats}
+
+    jax_runner = af_model.RunModel(cfg, subbatch_size=4, use_coreml=False)
+    proc_feat = jax_runner.process_features(raw_feat, random_seed=0)
+    jax_runner.init_params(proc_feat, random_seed=0)
+
+    # Give zero-init final projections small non-zero weights so parity is non-trivial.
+    rng = np.random.default_rng(2026)
+    mut_params = hk.data_structures.to_mutable_dict(jax_runner.params)
+    for k, sub in mut_params.items():
+      if any(
+          tag in k
+          for tag in ("transition2", "output_projection", "transition_2")
+      ) and "weights" in sub:
+        mut_params[k]["weights"] = jnp.asarray(
+            rng.standard_normal(sub["weights"].shape).astype(np.float32) * 0.02
+        )
+    shared_params = hk.data_structures.to_immutable_dict(mut_params)
+    jax_runner.params = shared_params
+
+    ref_out = jax_runner.predict(proc_feat, random_seed=0)
+
+    work_dir = _test_coreml_work_dir("run_model_hybrid")
+    cml_runner = af_model.RunModel(
+        cfg,
+        params=shared_params,
+        subbatch_size=16,
+        use_coreml=True,
+        coreml_precision="fp32",
+        coreml_compute_units="CPU_ONLY",
+        coreml_work_dir=str(work_dir),
+    )
+    hybrid_out = cml_runner.predict(proc_feat, random_seed=0)
+
+    # Confirm Core ML subgraphs were actually invoked during RunModel.predict.
+    self.assertIsNotNone(cml_runner._coreml_runtime)
+    calls = cml_runner._coreml_runtime.call_counts
+    self.assertGreater(
+        calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/pair_transition", 0),
+        0,
+    )
+    self.assertGreater(
+        calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/triangle_multiplication_outgoing", 0),
+        0,
+    )
+    self.assertGreater(
+        calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/triangle_multiplication_incoming", 0),
+        0,
+    )
+    self.assertGreater(
+        calls.get("alphafold/alphafold_iteration/structure_module/fold_iteration/transition", 0),
+        0,
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(hybrid_out["plddt"]),
+        np.asarray(ref_out["plddt"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(hybrid_out["structure_module"]["final_atom_positions"]),
+        np.asarray(ref_out["structure_module"]["final_atom_positions"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    cml_runner.close()
+
+
+if __name__ == "__main__":
+  absltest.main()
