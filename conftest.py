@@ -17,7 +17,11 @@
 This is needed to parse the absl flags before running the test.
 """
 
+import os
 import sys
+
+if sys.platform == 'darwin' and 'MPLBACKEND' not in os.environ:
+  os.environ['MPLBACKEND'] = 'Agg'
 
 from absl import flags
 import pytest

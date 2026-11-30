@@ -14,6 +14,7 @@
 
 """Full AlphaFold protein structure prediction script."""
 import enum
+import gc
 import json
 import os
 import pathlib
@@ -22,7 +23,7 @@ import random
 import shutil
 import sys
 import time
-from typing import Any, Dict, Union
+from typing import Any, Callable, Dict, Union
 
 from absl import app
 from absl import flags
@@ -231,29 +232,75 @@ flags.DEFINE_boolean(
     'recommended to enable if possible. GPUs must be available'
     ' if this setting is enabled.',
 )
+def _get_available_cpu_count() -> int:
+  """Returns the number of CPUs available to the current process."""
+  if hasattr(os, 'sched_getaffinity'):
+    return len(os.sched_getaffinity(0))
+  return os.cpu_count() or 1
+
+
 flags.DEFINE_integer(
     'jackhmmer_n_cpu',
-    # Unfortunately, os.process_cpu_count() is only available in Python 3.13+.
-    min(len(os.sched_getaffinity(0)), 8),
+    min(_get_available_cpu_count(), 8),
     'Number of CPUs to use for Jackhmmer. Defaults to min(cpu_count, 8). Going'
     ' above 8 CPUs provides very little additional speedup.',
     lower_bound=0,
 )
 flags.DEFINE_integer(
     'hmmsearch_n_cpu',
-    # Unfortunately, os.process_cpu_count() is only available in Python 3.13+.
-    min(len(os.sched_getaffinity(0)), 8),
+    min(_get_available_cpu_count(), 8),
     'Number of CPUs to use for HMMsearch. Defaults to min(cpu_count, 8). Going'
     ' above 8 CPUs provides very little additional speedup.',
     lower_bound=0,
 )
 flags.DEFINE_integer(
     'hhsearch_n_cpu',
-    # Unfortunately, os.process_cpu_count() is only available in Python 3.13+.
-    min(len(os.sched_getaffinity(0)), 8),
+    min(_get_available_cpu_count(), 8),
     'Number of CPUs to use for HHsearch. Defaults to min(cpu_count, 8). Going'
     ' above 8 CPUs provides very little additional speedup.',
     lower_bound=0,
+)
+flags.DEFINE_integer(
+    'subbatch_size',
+    None,
+    'Optional override for global_config.subbatch_size (e.g. 16 on Apple '
+    'Silicon for faster Evoformer inference within 16 GB unified memory).',
+)
+flags.DEFINE_boolean(
+    'use_coreml',
+    False,
+    'Whether to enable Core ML / ANE-GPU hybrid subgraph offload on macOS '
+    'with automatic JAX CPU fallback.',
+)
+flags.DEFINE_enum(
+    'coreml_precision',
+    'fp16',
+    ['fp16', 'fp32'],
+    'Compute precision for Core ML hybrid subgraphs on macOS.',
+)
+flags.DEFINE_enum(
+    'coreml_compute_units',
+    'ALL',
+    ['ALL', 'CPU_AND_NE', 'CPU_AND_GPU', 'CPU_ONLY'],
+    'Target Core ML compute units when --use_coreml is enabled.',
+)
+flags.DEFINE_boolean(
+    'sequential_model_loading',
+    sys.platform == 'darwin',
+    'Load and release one model at a time instead of holding all 5 models in '
+    'RAM simultaneously (recommended for 16 GB unified memory hosts).',
+)
+flags.DEFINE_list(
+    'models_to_run',
+    None,
+    'Optional subset of model names to run (e.g. model_3 or model_1,model_3). '
+    'Defaults to all models in the selected --model_preset.',
+)
+flags.DEFINE_boolean(
+    'use_templates',
+    True,
+    'Whether to run template search and featurization. Set to false for '
+    'template-free inference (no PDB70/mmCIF databases required).',
 )
 
 FLAGS = flags.FLAGS
@@ -347,7 +394,7 @@ def predict_structure(
     fasta_name: str,
     output_dir_base: str,
     data_pipeline: Union[pipeline.DataPipeline, pipeline_multimer.DataPipeline],
-    model_runners: Dict[str, model.RunModel],
+    model_runners: Dict[str, Union[model.RunModel, Callable[[], model.RunModel]]],
     amber_relaxer: relax.AmberRelaxation,
     benchmark: bool,
     random_seed: int,
@@ -384,9 +431,15 @@ def predict_structure(
 
   # Run the models.
   num_models = len(model_runners)
-  for model_index, (model_name, model_runner) in enumerate(
+  for model_index, (model_name, model_runner_or_factory) in enumerate(
       model_runners.items()
   ):
+    is_lazy_factory = callable(model_runner_or_factory) and not hasattr(
+        model_runner_or_factory, 'predict'
+    )
+    model_runner = (
+        model_runner_or_factory() if is_lazy_factory else model_runner_or_factory
+    )
     logging.info('Running model %s on %s', model_name, fasta_name)
     t_0 = time.time()
     model_random_seed = model_index + random_seed * num_models
@@ -469,6 +522,12 @@ def predict_structure(
         file_id=str(model_index),
         model_type=model_type,
     )
+
+    if is_lazy_factory:
+      if hasattr(model_runner, 'close'):
+        model_runner.close()
+      del model_runner
+      gc.collect()
 
   # Rank by model confidence.
   ranked_order = [
@@ -559,44 +618,65 @@ def main(argv):
   if len(argv) > 1:
     raise app.UsageError('Too many command-line arguments.')
 
-  for tool_name in (
-      'jackhmmer',
-      'hhblits',
-      'hhsearch',
-      'hmmsearch',
-      'hmmbuild',
-      'kalign',
-  ):
-    if not FLAGS[f'{tool_name}_binary_path'].value:
-      raise ValueError(
-          f'Could not find path to the "{tool_name}" binary. Make '
-          'sure it is installed on your system.'
-      )
-
   use_small_bfd = FLAGS.db_preset == 'reduced_dbs'
-  _check_flag(
-      'small_bfd_database_path', 'db_preset', should_be_set=use_small_bfd
-  )
-  _check_flag('bfd_database_path', 'db_preset', should_be_set=not use_small_bfd)
-  _check_flag(
-      'uniref30_database_path', 'db_preset', should_be_set=not use_small_bfd
-  )
-
   run_multimer_system = 'multimer' in FLAGS.model_preset
   model_type = 'Multimer' if run_multimer_system else 'Monomer'
-  _check_flag(
-      'pdb70_database_path',
-      'model_preset',
-      should_be_set=not run_multimer_system,
+  use_templates = FLAGS.use_templates and (
+      not FLAGS.use_precomputed_msas or bool(FLAGS.template_mmcif_dir)
   )
-  _check_flag(
-      'pdb_seqres_database_path',
-      'model_preset',
-      should_be_set=run_multimer_system,
-  )
-  _check_flag(
-      'uniprot_database_path', 'model_preset', should_be_set=run_multimer_system
-  )
+
+  if not FLAGS.use_precomputed_msas:
+    for tool_name in (
+        'jackhmmer',
+        'hhblits',
+        'hhsearch',
+        'hmmsearch',
+        'hmmbuild',
+        'kalign',
+    ):
+      if not FLAGS[f'{tool_name}_binary_path'].value:
+        raise ValueError(
+            f'Could not find path to the "{tool_name}" binary. Make '
+            'sure it is installed on your system.'
+        )
+
+    for required_db_flag in ('uniref90_database_path', 'mgnify_database_path'):
+      if not FLAGS[required_db_flag].value:
+        raise ValueError(
+            f'--{required_db_flag} must be set when --use_precomputed_msas=false.'
+        )
+
+    _check_flag(
+        'small_bfd_database_path', 'db_preset', should_be_set=use_small_bfd
+    )
+    _check_flag('bfd_database_path', 'db_preset', should_be_set=not use_small_bfd)
+    _check_flag(
+        'uniref30_database_path', 'db_preset', should_be_set=not use_small_bfd
+    )
+    _check_flag(
+        'uniprot_database_path', 'model_preset', should_be_set=run_multimer_system
+    )
+
+  if use_templates:
+    for required_tpl_flag in (
+        'template_mmcif_dir',
+        'max_template_date',
+        'obsolete_pdbs_path',
+    ):
+      if not FLAGS[required_tpl_flag].value:
+        raise ValueError(
+            f'--{required_tpl_flag} must be set when template search is enabled.'
+        )
+    _check_flag(
+        'pdb70_database_path',
+        'model_preset',
+        should_be_set=not run_multimer_system,
+    )
+    _check_flag(
+        'pdb_seqres_database_path',
+        'model_preset',
+        should_be_set=run_multimer_system,
+    )
 
   if FLAGS.model_preset == 'monomer_casp14':
     num_ensemble = 8
@@ -608,7 +688,10 @@ def main(argv):
   if len(fasta_names) != len(set(fasta_names)):
     raise ValueError('All FASTA paths must have a unique basename.')
 
-  if run_multimer_system:
+  if not use_templates:
+    template_searcher = None
+    template_featurizer = None
+  elif run_multimer_system:
     template_searcher = hmmsearch.Hmmsearch(
         binary_path=FLAGS.hmmsearch_binary_path,
         hmmbuild_binary_path=FLAGS.hmmbuild_binary_path,
@@ -667,22 +750,46 @@ def main(argv):
     data_pipeline = monomer_data_pipeline
 
   model_runners = {}
-  model_names = config.MODEL_PRESETS[FLAGS.model_preset]
-  for model_name in model_names:
-    model_config = config.model_config(model_name)
+  preset_model_names = config.MODEL_PRESETS[FLAGS.model_preset]
+  if FLAGS.models_to_run:
+    model_names = tuple(m.strip() for m in FLAGS.models_to_run if m.strip())
+  else:
+    model_names = preset_model_names
+
+  def _make_model_runner(target_model_name: str) -> model.RunModel:
+    model_config = config.model_config(target_model_name)
     if run_multimer_system:
       model_config.model.num_ensemble_eval = num_ensemble
     else:
       model_config.data.eval.num_ensemble = num_ensemble
     model_params = data.get_model_haiku_params(
-        model_name=model_name, data_dir=FLAGS.data_dir
+        model_name=target_model_name, data_dir=FLAGS.data_dir
     )
-    model_runner = model.RunModel(model_config, model_params)
-    for i in range(num_predictions_per_model):
-      model_runners[f'{model_name}_pred_{i}'] = model_runner
+    return model.RunModel(
+        model_config,
+        model_params,
+        subbatch_size=FLAGS.subbatch_size,
+        use_coreml=FLAGS.use_coreml,
+        coreml_precision=FLAGS.coreml_precision,
+        coreml_compute_units=FLAGS.coreml_compute_units,
+    )
+
+  for model_name in model_names:
+    if FLAGS.sequential_model_loading:
+      for i in range(num_predictions_per_model):
+        model_runners[f'{model_name}_pred_{i}'] = (
+            lambda _m=model_name: _make_model_runner(_m)
+        )
+    else:
+      model_runner = _make_model_runner(model_name)
+      for i in range(num_predictions_per_model):
+        model_runners[f'{model_name}_pred_{i}'] = model_runner
 
   logging.info(
-      'Have %d models: %s', len(model_runners), list(model_runners.keys())
+      'Have %d models (sequential_model_loading=%s): %s',
+      len(model_runners),
+      FLAGS.sequential_model_loading,
+      list(model_runners.keys()),
   )
 
   amber_relaxer = relax.AmberRelaxation(
@@ -721,11 +828,6 @@ if __name__ == '__main__':
       'fasta_paths',
       'output_dir',
       'data_dir',
-      'uniref90_database_path',
-      'mgnify_database_path',
-      'template_mmcif_dir',
-      'max_template_date',
-      'obsolete_pdbs_path',
       'use_gpu_relax',
   ])
 

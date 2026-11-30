@@ -17,6 +17,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+import sys
 from alphafold.common import residue_constants
 from alphafold.model import all_atom
 from alphafold.model import common_modules
@@ -30,6 +31,20 @@ from alphafold.model import utils
 import haiku as hk
 import jax
 import jax.numpy as jnp
+
+if sys.platform == 'darwin':
+  try:
+    from alphafold.model import macos_coreml as _macos_coreml
+  except Exception:  # pylint: disable=broad-except
+    _macos_coreml = None
+else:
+  _macos_coreml = None
+
+
+def _get_active_coreml_runtime():
+  if _macos_coreml is None:
+    return None
+  return _macos_coreml.get_active_coreml_runtime()
 
 
 _SOFTMAX_MASK = -1e9
@@ -537,6 +552,23 @@ class Transition(hk.Module):
     """
     _, _, nc = act.shape
 
+    rt = _get_active_coreml_runtime()
+    if (
+        rt is not None
+        and not is_training
+        and not hk.running_init()
+        and rt.has_subgraph(self.module_name)
+    ):
+      layer_idx = layer_stack.current_layer_index()
+      idx_arg = layer_idx if layer_idx is not None else jnp.int32(0)
+      mod_name = self.module_name
+      return jax.pure_callback(
+          lambda i, x: rt.run_transition_2d(mod_name, int(i), x),
+          jax.ShapeDtypeStruct(act.shape, act.dtype),
+          idx_arg,
+          act,
+      )
+
     num_intermediate = int(nc * self.config.num_intermediate_factor)
     mask = jnp.expand_dims(mask, axis=-1)
 
@@ -822,6 +854,25 @@ class MSARowAttentionWithPairBias(hk.Module):
     assert len(msa_act.shape) == 3
     assert len(msa_mask.shape) == 2
     assert c.orientation == 'per_row'
+
+    rt = _get_active_coreml_runtime()
+    if (
+        rt is not None
+        and not is_training
+        and not hk.running_init()
+        and rt.has_subgraph(self.module_name)
+    ):
+      layer_idx = layer_stack.current_layer_index()
+      idx_arg = layer_idx if layer_idx is not None else jnp.int32(0)
+      mod_name = self.module_name
+      return jax.pure_callback(
+          lambda i, m, mm, p: rt.run_msa_row_attention(mod_name, int(i), m, mm, p),
+          jax.ShapeDtypeStruct(msa_act.shape, msa_act.dtype),
+          idx_arg,
+          msa_act,
+          msa_mask,
+          pair_act,
+      )
 
     mask = msa_mask[:, None, None, :]
     assert len(mask.shape) == 4
@@ -1383,6 +1434,22 @@ class TriangleMultiplication(hk.Module):
     if self.config.fuse_projection_weights:
       return self._fused_triangle_multiplication(left_act, left_mask)
     else:
+      rt = _get_active_coreml_runtime()
+      if (
+          rt is not None
+          and not hk.running_init()
+          and rt.has_subgraph(self.module_name)
+      ):
+        layer_idx = layer_stack.current_layer_index()
+        idx_arg = layer_idx if layer_idx is not None else jnp.int32(0)
+        mod_name = self.module_name
+        return jax.pure_callback(
+            lambda i, x, m: rt.run_triangle_mult(mod_name, int(i), x, m),
+            jax.ShapeDtypeStruct(left_act.shape, left_act.dtype),
+            idx_arg,
+            left_act,
+            left_mask,
+        )
       return self._triangle_multiplication(left_act, left_mask)
 
   @hk.transparent

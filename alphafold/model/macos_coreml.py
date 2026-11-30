@@ -1,0 +1,975 @@
+# Copyright 2026 AlphaFold macOS Apple Silicon Port
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Core ML / Apple Neural Engine (ANE) subgraph acceleration and inspection.
+
+Translates AlphaFold 2 Haiku module parameters directly into Core ML MLProgram
+subgraphs (preserving original model architecture and pretrained weights),
+inspects actual backend placement via MLComputePlan, and provides an optional
+CoreMLHybridRuntime with automatic JAX CPU fallback for RunModel inference.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import os
+import pathlib
+import time
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import coremltools as ct
+from coremltools.converters.mil import Builder as mb
+from coremltools.converters.mil.mil import types
+from coremltools.models.compute_plan import MLComputePlan
+import numpy as np
+
+
+LAYER_NORM_EPS = 1e-5
+SOFTMAX_MASK_VALUE = -1e4  # Safe for fp16 and fp32 while zeroing masked probs.
+
+_ACTIVE_RUNTIME: contextvars.ContextVar[Optional["CoreMLHybridRuntime"]] = (
+    contextvars.ContextVar("alphafold_macos_coreml_runtime", default=None)
+)
+
+
+def _as_f32(arr: Any) -> np.ndarray:
+  return np.asarray(arr, dtype=np.float32)
+
+
+def _get_subparams(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    submodule: str,
+) -> Mapping[str, Any]:
+  key = f"{prefix}/{submodule}" if prefix else submodule
+  if key not in params:
+    raise KeyError(
+        f"Expected Haiku parameter key '{key}' not found. "
+        f"Available keys sample: {sorted(params.keys())[:10]}"
+    )
+  return params[key]
+
+
+def _slice_layer_params(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    layer_idx: int,
+) -> Dict[str, Dict[str, np.ndarray]]:
+  """Slices stacked layer_stack Haiku params along axis 0 for a single layer."""
+  sliced: Dict[str, Dict[str, np.ndarray]] = {}
+  prefix_slash = prefix + "/"
+  for key, subdict in params.items():
+    if key == prefix or key.startswith(prefix_slash):
+      sliced[key] = {
+          pname: np.asarray(pval[layer_idx]) for pname, pval in subdict.items()
+      }
+  return sliced
+
+
+def _layer_norm_nchw(x, scale_4d: np.ndarray, offset_4d: np.ndarray):
+  """ANE-friendly channel-axis (axis=1) LayerNorm on 4D NCHW tensors."""
+  mean = mb.reduce_mean(x=x, axes=[1], keep_dims=True)
+  diff = mb.sub(x=x, y=mean)
+  var = mb.reduce_mean(x=mb.mul(x=diff, y=diff), axes=[1], keep_dims=True)
+  inv_std = mb.rsqrt(x=mb.add(x=var, y=np.float32(LAYER_NORM_EPS)))
+  norm = mb.mul(x=diff, y=inv_std)
+  return mb.add(x=mb.mul(x=norm, y=scale_4d), y=offset_4d)
+
+
+def build_transition_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    spatial_shape: Tuple[int, int],
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+    ane_4d_layout: bool = True,
+) -> ct.models.MLModel:
+  """Builds a Core ML MLProgram for AlphaFold's Evoformer Transition MLP."""
+  ln_p = _get_subparams(params, prefix, "input_layer_norm")
+  t1_p = _get_subparams(params, prefix, "transition1")
+  t2_p = _get_subparams(params, prefix, "transition2")
+
+  scale = _as_f32(ln_p["scale"])
+  offset = _as_f32(ln_p["offset"])
+  w1 = _as_f32(t1_p["weights"])  # [C, 4C]
+  b1 = _as_f32(t1_p["bias"])     # [4C]
+  w2 = _as_f32(t2_p["weights"])  # [4C, C]
+  b2 = _as_f32(t2_p["bias"])     # [C]
+
+  c_in, _ = w1.shape
+  h, w = spatial_shape
+
+  if ane_4d_layout:
+    w1_conv = np.ascontiguousarray(w1.T[:, :, None, None])  # [4C, C, 1, 1]
+    w2_conv = np.ascontiguousarray(w2.T[:, :, None, None])  # [C, 4C, 1, 1]
+    scale_4d = scale.reshape(1, c_in, 1, 1)
+    offset_4d = offset.reshape(1, c_in, 1, 1)
+
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1, c_in, h, w), dtype=types.fp32)])
+    def prog(x):
+      x_norm = _layer_norm_nchw(x, scale_4d, offset_4d)
+      h1 = mb.conv(x=x_norm, weight=w1_conv, bias=b1)
+      h1 = mb.relu(x=h1)
+      out = mb.conv(x=h1, weight=w2_conv, bias=b2, name="out")
+      return out
+  else:
+    w1_t = np.ascontiguousarray(w1.T)  # [4C, C]
+    w2_t = np.ascontiguousarray(w2.T)  # [C, 4C]
+
+    @mb.program(input_specs=[mb.TensorSpec(shape=(h, w, c_in), dtype=types.fp32)])
+    def prog(x):
+      x_norm = mb.layer_norm(
+          x=x,
+          axes=[-1],
+          gamma=scale,
+          beta=offset,
+          epsilon=np.float32(LAYER_NORM_EPS),
+      )
+      h1 = mb.linear(x=x_norm, weight=w1_t, bias=b1)
+      h1 = mb.relu(x=h1)
+      out = mb.linear(x=h1, weight=w2_t, bias=b2, name="out")
+      return out
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_triangle_mult_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    num_res: int,
+    equation: str = "ikc,jkc->ijc",
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+) -> ct.models.MLModel:
+  """Builds a Core ML MLProgram for AlphaFold's TriangleMultiplication module.
+
+  Supports both outgoing (`ikc,jkc->ijc`) and incoming (`kjc,kic->ijc`).
+  """
+  if equation not in ("ikc,jkc->ijc", "kjc,kic->ijc"):
+    raise ValueError(f"Unsupported triangle multiplication equation: {equation}")
+
+  ln_in = _get_subparams(params, prefix, "layer_norm_input")
+  lp = _get_subparams(params, prefix, "left_projection")
+  rp = _get_subparams(params, prefix, "right_projection")
+  lg = _get_subparams(params, prefix, "left_gate")
+  rg = _get_subparams(params, prefix, "right_gate")
+  ln_c = _get_subparams(params, prefix, "center_layer_norm")
+  op = _get_subparams(params, prefix, "output_projection")
+  gl = _get_subparams(params, prefix, "gating_linear")
+
+  c_z = _as_f32(ln_in["scale"]).shape[0]
+  c_mid = _as_f32(lp["weights"]).shape[1]
+
+  scale_in = _as_f32(ln_in["scale"]).reshape(1, c_z, 1, 1)
+  offset_in = _as_f32(ln_in["offset"]).reshape(1, c_z, 1, 1)
+
+  lp_w = np.ascontiguousarray(_as_f32(lp["weights"]).T[:, :, None, None])
+  lp_b = _as_f32(lp["bias"])
+  rp_w = np.ascontiguousarray(_as_f32(rp["weights"]).T[:, :, None, None])
+  rp_b = _as_f32(rp["bias"])
+  lg_w = np.ascontiguousarray(_as_f32(lg["weights"]).T[:, :, None, None])
+  lg_b = _as_f32(lg["bias"])
+  rg_w = np.ascontiguousarray(_as_f32(rg["weights"]).T[:, :, None, None])
+  rg_b = _as_f32(rg["bias"])
+
+  scale_c = _as_f32(ln_c["scale"]).reshape(1, c_mid, 1, 1)
+  offset_c = _as_f32(ln_c["offset"]).reshape(1, c_mid, 1, 1)
+
+  op_w = np.ascontiguousarray(_as_f32(op["weights"]).T[:, :, None, None])
+  op_b = _as_f32(op["bias"])
+  gl_w = np.ascontiguousarray(_as_f32(gl["weights"]).T[:, :, None, None])
+  gl_b = _as_f32(gl["bias"])
+
+  is_outgoing = equation == "ikc,jkc->ijc"
+
+  # Inputs: pair_act [1, C_z, N, N], pair_mask [1, 1, N, N]
+  @mb.program(
+      input_specs=[
+          mb.TensorSpec(shape=(1, c_z, num_res, num_res), dtype=types.fp32),
+          mb.TensorSpec(shape=(1, 1, num_res, num_res), dtype=types.fp32),
+      ]
+  )
+  def prog(pair_act, pair_mask):
+    act = _layer_norm_nchw(pair_act, scale_in, offset_in)
+    input_act = act
+
+    a = mb.mul(
+        x=mb.mul(x=mb.conv(x=act, weight=lp_w, bias=lp_b), y=pair_mask),
+        y=mb.sigmoid(x=mb.conv(x=act, weight=lg_w, bias=lg_b)),
+    )
+    b = mb.mul(
+        x=mb.mul(x=mb.conv(x=act, weight=rp_w, bias=rp_b), y=pair_mask),
+        y=mb.sigmoid(x=mb.conv(x=act, weight=rg_w, bias=rg_b)),
+    )
+
+    # a, b have shape [1, C_mid, N, N]
+    # Outgoing 'ikc,jkc->ijc': for each c, a[i,k] @ b[j,k]^T -> matmul(a, b, transpose_y=True)
+    # Incoming 'kjc,kic->ijc': for each c, b[k,i]^T @ a[k,j] -> matmul(b, a, transpose_x=True)
+    if is_outgoing:
+      tri = mb.matmul(x=a, y=b, transpose_x=False, transpose_y=True)
+    else:
+      tri = mb.matmul(x=b, y=a, transpose_x=True, transpose_y=False)
+
+    tri_norm = _layer_norm_nchw(tri, scale_c, offset_c)
+    proj = mb.conv(x=tri_norm, weight=op_w, bias=op_b)
+    gate = mb.sigmoid(x=mb.conv(x=input_act, weight=gl_w, bias=gl_b))
+    out = mb.mul(x=proj, y=gate, name="out")
+    return out
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_msa_row_attention_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    num_seq: int,
+    num_res: int,
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+    ane_4d_layout: bool = True,
+) -> ct.models.MLModel:
+  """Builds a Core ML MLProgram for MSARowAttentionWithPairBias.
+
+  When `ane_4d_layout=True`, uses 4D NCHW tensors with 1x1 convolutions and
+  per-head 4D [1, N_seq, N_res, d] matmuls so Apple Neural Engine can compile
+  and execute the subgraph. Input/output shapes in 4D mode:
+    - msa_act:  [1, c_m, N_seq, N_res]
+    - msa_mask: [1, 1, N_seq, N_res]
+    - pair_act: [1, c_z, N_res, N_res]
+    - out:      [1, c_m, N_seq, N_res]
+  """
+  q_norm = _get_subparams(params, prefix, "query_norm")
+  p_norm = _get_subparams(params, prefix, "feat_2d_norm")
+  root_p = params[prefix]
+  attn_p = _get_subparams(params, prefix, "attention")
+
+  q_scale = _as_f32(q_norm["scale"])
+  q_offset = _as_f32(q_norm["offset"])
+  p_scale = _as_f32(p_norm["scale"])
+  p_offset = _as_f32(p_norm["offset"])
+  feat_2d_w = _as_f32(root_p["feat_2d_weights"])  # [c_z, H]
+
+  q_w = _as_f32(attn_p["query_w"])   # [c_m, H, d]
+  k_w = _as_f32(attn_p["key_w"])     # [c_m, H, d]
+  v_w = _as_f32(attn_p["value_w"])   # [c_m, H, d]
+  g_w = _as_f32(attn_p["gating_w"])  # [c_m, H, d]
+  g_b = _as_f32(attn_p["gating_b"])  # [H, d]
+  o_w = _as_f32(attn_p["output_w"])  # [H, d, c_m]
+  o_b = _as_f32(attn_p["output_b"])  # [c_m]
+
+  c_m, num_head, head_dim = q_w.shape
+  c_z = feat_2d_w.shape[0]
+  total_hd = num_head * head_dim
+
+  q_w_mat = np.ascontiguousarray(
+      (q_w * (head_dim ** -0.5)).reshape(c_m, total_hd).T
+  )
+  k_w_mat = np.ascontiguousarray(k_w.reshape(c_m, total_hd).T)
+  v_w_mat = np.ascontiguousarray(v_w.reshape(c_m, total_hd).T)
+  g_w_mat = np.ascontiguousarray(g_w.reshape(c_m, total_hd).T)
+  g_b_vec = np.ascontiguousarray(g_b.reshape(total_hd))
+  o_w_mat = np.ascontiguousarray(o_w.reshape(total_hd, c_m).T)
+  feat_2d_w_t = np.ascontiguousarray(feat_2d_w.T)  # [H, c_z]
+
+  if ane_4d_layout:
+    q_scale_4d = q_scale.reshape(1, c_m, 1, 1)
+    q_offset_4d = q_offset.reshape(1, c_m, 1, 1)
+    p_scale_4d = p_scale.reshape(1, c_z, 1, 1)
+    p_offset_4d = p_offset.reshape(1, c_z, 1, 1)
+
+    q_w_4d = np.ascontiguousarray(q_w_mat[:, :, None, None])
+    k_w_4d = np.ascontiguousarray(k_w_mat[:, :, None, None])
+    v_w_4d = np.ascontiguousarray(v_w_mat[:, :, None, None])
+    g_w_4d = np.ascontiguousarray(g_w_mat[:, :, None, None])
+    o_w_4d = np.ascontiguousarray(o_w_mat[:, :, None, None])
+    feat_2d_w_4d = np.ascontiguousarray(feat_2d_w_t[:, :, None, None])
+
+    @mb.program(
+        input_specs=[
+            mb.TensorSpec(shape=(1, c_m, num_seq, num_res), dtype=types.fp32),
+            mb.TensorSpec(shape=(1, 1, num_seq, num_res), dtype=types.fp32),
+            mb.TensorSpec(shape=(1, c_z, num_res, num_res), dtype=types.fp32),
+        ]
+    )
+    def prog(msa_act, msa_mask, pair_act):
+      msa_norm = _layer_norm_nchw(msa_act, q_scale_4d, q_offset_4d)
+      pair_norm = _layer_norm_nchw(pair_act, p_scale_4d, p_offset_4d)
+
+      # Pair bias: [1, H, N_res, N_res]
+      pair_bias = mb.conv(x=pair_norm, weight=feat_2d_w_4d)
+      bias_heads = mb.split(x=pair_bias, num_splits=num_head, axis=1)
+
+      # Q, K, V: [1, H*d, N_seq, N_res] -> split into num_head x [1, d, N_seq, N_res]
+      q_heads = mb.split(x=mb.conv(x=msa_norm, weight=q_w_4d), num_splits=num_head, axis=1)
+      k_heads = mb.split(x=mb.conv(x=msa_norm, weight=k_w_4d), num_splits=num_head, axis=1)
+      v_heads = mb.split(x=mb.conv(x=msa_norm, weight=v_w_4d), num_splits=num_head, axis=1)
+
+      # Mask: [1, 1, N_seq, N_res] -> [1, N_seq, 1, N_res]
+      mask_b = mb.transpose(x=msa_mask, perm=[0, 2, 1, 3])
+      neg_mask = mb.mul(
+          x=mb.sub(x=np.float32(1.0), y=mask_b),
+          y=np.float32(SOFTMAX_MASK_VALUE),
+      )
+
+      head_outs = []
+      for h_idx in range(num_head):
+        # [1, d, N_seq, N_res] -> [1, N_seq, N_res, d]
+        q_h = mb.transpose(x=q_heads[h_idx], perm=[0, 2, 3, 1])
+        k_h = mb.transpose(x=k_heads[h_idx], perm=[0, 2, 3, 1])
+        v_h = mb.transpose(x=v_heads[h_idx], perm=[0, 2, 3, 1])
+
+        # [1, N_seq, N_res, N_res]
+        logits_h = mb.matmul(x=q_h, y=k_h, transpose_x=False, transpose_y=True)
+        logits_h = mb.add(x=logits_h, y=bias_heads[h_idx])
+        logits_h = mb.add(x=logits_h, y=neg_mask)
+        weights_h = mb.softmax(x=logits_h, axis=-1)
+
+        # [1, N_seq, N_res, d] -> [1, d, N_seq, N_res]
+        ctx_h = mb.matmul(x=weights_h, y=v_h)
+        ctx_h = mb.transpose(x=ctx_h, perm=[0, 3, 1, 2])
+        head_outs.append(ctx_h)
+
+      weighted = mb.concat(values=head_outs, axis=1)
+      gate = mb.sigmoid(x=mb.conv(x=msa_norm, weight=g_w_4d, bias=g_b_vec))
+      weighted = mb.mul(x=weighted, y=gate)
+      out = mb.conv(x=weighted, weight=o_w_4d, bias=o_b, name="out")
+      return out
+  else:
+    @mb.program(
+        input_specs=[
+            mb.TensorSpec(shape=(num_seq, num_res, c_m), dtype=types.fp32),
+            mb.TensorSpec(shape=(num_seq, num_res), dtype=types.fp32),
+            mb.TensorSpec(shape=(num_res, num_res, c_z), dtype=types.fp32),
+        ]
+    )
+    def prog(msa_act, msa_mask, pair_act):
+      msa_norm = mb.layer_norm(
+          x=msa_act,
+          axes=[-1],
+          gamma=q_scale,
+          beta=q_offset,
+          epsilon=np.float32(LAYER_NORM_EPS),
+      )
+      pair_norm = mb.layer_norm(
+          x=pair_act,
+          axes=[-1],
+          gamma=p_scale,
+          beta=p_offset,
+          epsilon=np.float32(LAYER_NORM_EPS),
+      )
+      bias_rrh = mb.linear(x=pair_norm, weight=feat_2d_w_t)
+      bias_hrr = mb.transpose(x=bias_rrh, perm=[2, 0, 1])
+      bias_1hrr = mb.expand_dims(x=bias_hrr, axes=[0])
+
+      q = mb.transpose(
+          x=mb.reshape(x=mb.linear(x=msa_norm, weight=q_w_mat), shape=[num_seq, num_res, num_head, head_dim]),
+          perm=[0, 2, 1, 3],
+      )
+      k = mb.transpose(
+          x=mb.reshape(x=mb.linear(x=msa_norm, weight=k_w_mat), shape=[num_seq, num_res, num_head, head_dim]),
+          perm=[0, 2, 1, 3],
+      )
+      v = mb.transpose(
+          x=mb.reshape(x=mb.linear(x=msa_norm, weight=v_w_mat), shape=[num_seq, num_res, num_head, head_dim]),
+          perm=[0, 2, 1, 3],
+      )
+
+      logits = mb.matmul(x=q, y=k, transpose_x=False, transpose_y=True)
+      logits = mb.add(x=logits, y=bias_1hrr)
+
+      mask_4d = mb.reshape(x=msa_mask, shape=[num_seq, 1, 1, num_res])
+      neg_mask = mb.mul(
+          x=mb.sub(x=np.float32(1.0), y=mask_4d),
+          y=np.float32(SOFTMAX_MASK_VALUE),
+      )
+      logits = mb.add(x=logits, y=neg_mask)
+      weights = mb.softmax(x=logits, axis=-1)
+
+      weighted = mb.matmul(x=weights, y=v)
+      weighted = mb.transpose(x=weighted, perm=[0, 2, 1, 3])
+      weighted = mb.reshape(x=weighted, shape=[num_seq, num_res, total_hd])
+
+      gate = mb.sigmoid(x=mb.linear(x=msa_norm, weight=g_w_mat, bias=g_b_vec))
+      weighted = mb.mul(x=weighted, y=gate)
+
+      out = mb.linear(x=weighted, weight=o_w_mat, bias=o_b, name="out")
+      return out
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_triangle_attention_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    num_res: int,
+    orientation: str = "per_row",
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+) -> ct.models.MLModel:
+  """Builds an ANE-friendly 4D NCHW Core ML MLProgram for TriangleAttention.
+
+  Input/output shapes:
+    - pair_act:  [1, c_z, N_res, N_res]
+    - pair_mask: [1, 1, N_res, N_res]
+    - out:       [1, c_z, N_res, N_res]
+  """
+  if orientation not in ("per_row", "per_column"):
+    raise ValueError(f"Unsupported TriangleAttention orientation: {orientation}")
+
+  q_norm = _get_subparams(params, prefix, "query_norm")
+  root_p = params[prefix]
+  attn_p = _get_subparams(params, prefix, "attention")
+
+  q_scale = _as_f32(q_norm["scale"])
+  q_offset = _as_f32(q_norm["offset"])
+  feat_2d_w = _as_f32(root_p["feat_2d_weights"])  # [c_z, H]
+
+  q_w = _as_f32(attn_p["query_w"])   # [c_z, H, d]
+  k_w = _as_f32(attn_p["key_w"])     # [c_z, H, d]
+  v_w = _as_f32(attn_p["value_w"])   # [c_z, H, d]
+  g_w = _as_f32(attn_p["gating_w"])  # [c_z, H, d]
+  g_b = _as_f32(attn_p["gating_b"])  # [H, d]
+  o_w = _as_f32(attn_p["output_w"])  # [H, d, c_z]
+  o_b = _as_f32(attn_p["output_b"])  # [c_z]
+
+  c_z, num_head, head_dim = q_w.shape
+  total_hd = num_head * head_dim
+
+  q_scale_4d = q_scale.reshape(1, c_z, 1, 1)
+  q_offset_4d = q_offset.reshape(1, c_z, 1, 1)
+  q_w_4d = np.ascontiguousarray(
+      (q_w * (head_dim ** -0.5)).reshape(c_z, total_hd).T[:, :, None, None]
+  )
+  k_w_4d = np.ascontiguousarray(k_w.reshape(c_z, total_hd).T[:, :, None, None])
+  v_w_4d = np.ascontiguousarray(v_w.reshape(c_z, total_hd).T[:, :, None, None])
+  g_w_4d = np.ascontiguousarray(g_w.reshape(c_z, total_hd).T[:, :, None, None])
+  g_b_vec = np.ascontiguousarray(g_b.reshape(total_hd))
+  o_w_4d = np.ascontiguousarray(o_w.reshape(total_hd, c_z).T[:, :, None, None])
+  feat_2d_w_4d = np.ascontiguousarray(feat_2d_w.T[:, :, None, None])  # [H, c_z, 1, 1]
+
+  is_col = orientation == "per_column"
+
+  @mb.program(
+      input_specs=[
+          mb.TensorSpec(shape=(1, c_z, num_res, num_res), dtype=types.fp32),
+          mb.TensorSpec(shape=(1, 1, num_res, num_res), dtype=types.fp32),
+      ]
+  )
+  def prog(pair_act, pair_mask):
+    act = mb.transpose(x=pair_act, perm=[0, 1, 3, 2]) if is_col else pair_act
+    mask = mb.transpose(x=pair_mask, perm=[0, 1, 3, 2]) if is_col else pair_mask
+
+    act_norm = _layer_norm_nchw(act, q_scale_4d, q_offset_4d)
+    pair_bias = mb.conv(x=act_norm, weight=feat_2d_w_4d)
+    bias_heads = mb.split(x=pair_bias, num_splits=num_head, axis=1)
+
+    q_heads = mb.split(x=mb.conv(x=act_norm, weight=q_w_4d), num_splits=num_head, axis=1)
+    k_heads = mb.split(x=mb.conv(x=act_norm, weight=k_w_4d), num_splits=num_head, axis=1)
+    v_heads = mb.split(x=mb.conv(x=act_norm, weight=v_w_4d), num_splits=num_head, axis=1)
+
+    mask_b = mb.transpose(x=mask, perm=[0, 2, 1, 3])
+    neg_mask = mb.mul(
+        x=mb.sub(x=np.float32(1.0), y=mask_b),
+        y=np.float32(SOFTMAX_MASK_VALUE),
+    )
+
+    head_outs = []
+    for h_idx in range(num_head):
+      q_h = mb.transpose(x=q_heads[h_idx], perm=[0, 2, 3, 1])
+      k_h = mb.transpose(x=k_heads[h_idx], perm=[0, 2, 3, 1])
+      v_h = mb.transpose(x=v_heads[h_idx], perm=[0, 2, 3, 1])
+
+      logits_h = mb.matmul(x=q_h, y=k_h, transpose_x=False, transpose_y=True)
+      logits_h = mb.add(x=logits_h, y=bias_heads[h_idx])
+      logits_h = mb.add(x=logits_h, y=neg_mask)
+      weights_h = mb.softmax(x=logits_h, axis=-1)
+
+      ctx_h = mb.matmul(x=weights_h, y=v_h)
+      ctx_h = mb.transpose(x=ctx_h, perm=[0, 3, 1, 2])
+      head_outs.append(ctx_h)
+
+    weighted = mb.concat(values=head_outs, axis=1)
+    gate = mb.sigmoid(x=mb.conv(x=act_norm, weight=g_w_4d, bias=g_b_vec))
+    weighted = mb.mul(x=weighted, y=gate)
+    out = mb.conv(x=weighted, weight=o_w_4d, bias=o_b)
+    if is_col:
+      out = mb.transpose(x=out, perm=[0, 1, 3, 2], name="out")
+    else:
+      out = mb.identity(x=out, name="out")
+    return out
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_structure_transition_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    num_res: int,
+    num_layers: int = 3,
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+) -> ct.models.MLModel:
+  """Builds an ANE-friendly 4D NCHW Core ML MLProgram for StructureModule Transition MLP.
+
+  Matches FoldIteration lines 356-371:
+    input_act = act
+    for i in range(num_layer_in_transition):
+      act = Linear(c.num_channel, name='transition')(act)
+      if i < num_layer_in_transition - 1: act = relu(act)
+    act = LayerNorm(name='transition_layer_norm')(act + input_act)
+
+  Input/output shape: [1, c_s, 1, num_res].
+  """
+  layer_names = ["transition"] + [f"transition_{i}" for i in range(1, num_layers)]
+  weights_4d = []
+  biases = []
+  for lname in layer_names:
+    p = _get_subparams(params, prefix, lname)
+    w = _as_f32(p["weights"])
+    b = _as_f32(p["bias"])
+    weights_4d.append(np.ascontiguousarray(w.T[:, :, None, None]))
+    biases.append(b)
+
+  ln_p = _get_subparams(params, prefix, "transition_layer_norm")
+  c_s = _as_f32(ln_p["scale"]).shape[0]
+  scale_4d = _as_f32(ln_p["scale"]).reshape(1, c_s, 1, 1)
+  offset_4d = _as_f32(ln_p["offset"]).reshape(1, c_s, 1, 1)
+
+  @mb.program(input_specs=[mb.TensorSpec(shape=(1, c_s, 1, num_res), dtype=types.fp32)])
+  def prog(x):
+    h = x
+    for idx, (w_4d, b_vec) in enumerate(zip(weights_4d, biases)):
+      h = mb.conv(x=h, weight=w_4d, bias=b_vec)
+      if idx < len(weights_4d) - 1:
+        h = mb.relu(x=h)
+    h = mb.add(x=h, y=x)
+    out = _layer_norm_nchw(h, scale_4d, offset_4d)
+    return mb.identity(x=out, name="out")
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def build_ipa_projections_coreml(
+    params: Mapping[str, Mapping[str, Any]],
+    prefix: str,
+    num_res: int,
+    compute_precision: Any = ct.precision.FLOAT16,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+) -> ct.models.MLModel:
+  """Builds an ANE-friendly 4D NCHW Core ML MLProgram for IPA linear projections.
+
+  Fuses the 4 1D linear projections (`q_scalar`, `kv_scalar`, `q_point_local`,
+  `kv_point_local`) on `inputs_1d` [1, c_s, 1, N_res] and `attention_2d` on
+  `inputs_2d` [1, c_z, N_res, N_res].
+  """
+  q_s = _get_subparams(params, prefix, "q_scalar")
+  kv_s = _get_subparams(params, prefix, "kv_scalar")
+  q_p = _get_subparams(params, prefix, "q_point_local")
+  kv_p = _get_subparams(params, prefix, "kv_point_local")
+  a_2d = _get_subparams(params, prefix, "attention_2d")
+
+  c_s = _as_f32(q_s["weights"]).shape[0]
+  c_z = _as_f32(a_2d["weights"]).shape[0]
+
+  # Concatenate the 4 1D projections into a single 1x1 conv for maximum ANE efficiency.
+  w_1d_cat = np.concatenate(
+      [
+          _as_f32(q_s["weights"]),
+          _as_f32(kv_s["weights"]),
+          _as_f32(q_p["weights"]),
+          _as_f32(kv_p["weights"]),
+      ],
+      axis=1,
+  )
+  b_1d_cat = np.concatenate(
+      [
+          _as_f32(q_s["bias"]),
+          _as_f32(kv_s["bias"]),
+          _as_f32(q_p["bias"]),
+          _as_f32(kv_p["bias"]),
+      ],
+      axis=0,
+  )
+  w_1d_4d = np.ascontiguousarray(w_1d_cat.T[:, :, None, None])
+  w_2d_4d = np.ascontiguousarray(_as_f32(a_2d["weights"]).T[:, :, None, None])
+  b_2d = _as_f32(a_2d["bias"])
+
+  @mb.program(
+      input_specs=[
+          mb.TensorSpec(shape=(1, c_s, 1, num_res), dtype=types.fp32),
+          mb.TensorSpec(shape=(1, c_z, num_res, num_res), dtype=types.fp32),
+      ]
+  )
+  def prog(inputs_1d, inputs_2d):
+    proj_1d = mb.conv(x=inputs_1d, weight=w_1d_4d, bias=b_1d_cat, name="proj_1d")
+    attn_2d = mb.conv(x=inputs_2d, weight=w_2d_4d, bias=b_2d, name="attn_2d")
+    return proj_1d, attn_2d
+
+  return ct.convert(
+      prog,
+      convert_to="mlprogram",
+      minimum_deployment_target=ct.target.macOS15,
+      compute_precision=compute_precision,
+      compute_units=compute_units,
+  )
+
+
+def inspect_compute_plan(
+    mlmodel: ct.models.MLModel,
+    work_dir: str | pathlib.Path,
+    name: str,
+    compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
+) -> Dict[str, Any]:
+  """Saves, compiles, and queries Apple MLComputePlan for actual device placement."""
+  work_path = pathlib.Path(work_dir)
+  work_path.mkdir(parents=True, exist_ok=True)
+  pkg_path = work_path / f"{name}.mlpackage"
+  mlmodel.save(str(pkg_path))
+  compiled_path = mlmodel.get_compiled_model_path()
+  plan = MLComputePlan.load_from_path(compiled_path, compute_units=compute_units)
+
+  device_op_counts: Dict[str, int] = {}
+  device_cost_sums: Dict[str, float] = {}
+  op_details = []
+
+  program = plan.model_structure.program
+  if program is not None and "main" in program.functions:
+    block = program.functions["main"].block
+    for op in block.operations:
+      usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
+      cost = plan.get_estimated_cost_for_mlprogram_operation(op)
+      pref = type(usage.preferred_compute_device).__name__ if usage else "Unknown"
+      supported = (
+          [type(d).__name__ for d in usage.supported_compute_devices]
+          if usage
+          else []
+      )
+      weight = float(cost.weight) if cost is not None else 0.0
+      device_op_counts[pref] = device_op_counts.get(pref, 0) + 1
+      device_cost_sums[pref] = device_cost_sums.get(pref, 0.0) + weight
+      op_details.append({
+          "op": op.operator_name,
+          "preferred_device": pref,
+          "supported_devices": supported,
+          "cost_weight": round(weight, 6),
+      })
+
+  return {
+      "name": name,
+      "compute_units": str(compute_units),
+      "mlpackage_path": str(pkg_path),
+      "compiled_path": str(compiled_path),
+      "total_ops": len(op_details),
+      "device_op_counts": device_op_counts,
+      "device_cost_share": {k: round(v, 4) for k, v in device_cost_sums.items()},
+      "ops": op_details,
+  }
+
+
+def _resolve_compute_units(name: str) -> ct.ComputeUnit:
+  mapping = {
+      "ALL": ct.ComputeUnit.ALL,
+      "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
+      "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
+      "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
+  }
+  key = name.upper()
+  if key not in mapping:
+    raise ValueError(f"Unknown Core ML compute_units '{name}'; expected one of {sorted(mapping)}")
+  return mapping[key]
+
+
+def _resolve_precision(name: str) -> Any:
+  key = name.lower()
+  if key in ("fp16", "float16"):
+    return ct.precision.FLOAT16
+  if key in ("fp32", "float32"):
+    return ct.precision.FLOAT32
+  raise ValueError(f"Unknown Core ML precision '{name}'; expected fp16 or fp32")
+
+
+class CoreMLHybridRuntime:
+  """Manages compiled Core ML subgraphs for hybrid JAX+CoreML AlphaFold inference.
+
+  Preserves exact Haiku parameter layout (no weight format changes) and falls back
+  transparently to JAX CPU if any subgraph is unavailable or raises at runtime.
+  """
+
+  DEFAULT_SUBGRAPHS = (
+      "pair_transition",
+      "triangle_multiplication_outgoing",
+      "triangle_multiplication_incoming",
+      "structure_transition",
+  )
+
+  def __init__(
+      self,
+      precision: str = "fp16",
+      compute_units: str = "ALL",
+      enabled_subgraphs: Sequence[str] = DEFAULT_SUBGRAPHS,
+      work_dir: Optional[str | pathlib.Path] = None,
+      inspect_first_layer_plan: bool = True,
+  ):
+    self.precision_name = precision
+    self.compute_units_name = compute_units
+    self.compute_precision = _resolve_precision(precision)
+    self.compute_units = _resolve_compute_units(compute_units)
+    self.enabled_subgraphs = tuple(enabled_subgraphs)
+    self.inspect_first_layer_plan = inspect_first_layer_plan
+    if work_dir is None:
+      base = os.environ.get("LOOP_BUILD_ROOT") or os.environ.get("TMPDIR") or "."
+      work_dir = pathlib.Path(base) / "coreml_hybrid_cache"
+    self.work_dir = pathlib.Path(work_dir)
+    self.work_dir.mkdir(parents=True, exist_ok=True)
+
+    self._models: Dict[Tuple[str, int], ct.models.MLModel] = {}
+    self._compiled_shapes: Optional[Tuple[int, int]] = None
+    self.compute_plans: Dict[str, Dict[str, Any]] = {}
+    self.compile_stats: Dict[str, Any] = {}
+    self.call_counts: Dict[str, int] = {}
+    self.fallback_counts: Dict[str, int] = {}
+
+  def prepare(
+      self,
+      params: Mapping[str, Mapping[str, Any]],
+      num_res: int,
+      num_seq: int = 0,
+      evoformer_prefix: str = "alphafold/alphafold_iteration/evoformer/evoformer_iteration",
+      structure_prefix: str = "alphafold/alphafold_iteration/structure_module/fold_iteration",
+      num_evoformer_blocks: Optional[int] = None,
+  ) -> Dict[str, Any]:
+    """Compiles Core ML subgraphs for the given Haiku params and sequence length."""
+    if self._compiled_shapes == (num_res, num_seq) and self._models:
+      return self.compile_stats
+
+    self.close()
+    t0 = time.perf_counter()
+    compiled_count = 0
+    failed_subgraphs: List[str] = []
+
+    # Detect number of stacked Evoformer blocks from Haiku params.
+    if num_evoformer_blocks is None:
+      probe_key = f"{evoformer_prefix}/pair_transition/input_layer_norm"
+      if probe_key in params and "scale" in params[probe_key]:
+        arr = params[probe_key]["scale"]
+        num_evoformer_blocks = int(arr.shape[0]) if arr.ndim == 2 else 1
+      else:
+        num_evoformer_blocks = 0
+
+    for layer_idx in range(num_evoformer_blocks):
+      layer_params = _slice_layer_params(params, evoformer_prefix, layer_idx)
+
+      if "pair_transition" in self.enabled_subgraphs:
+        mod_path = f"{evoformer_prefix}/pair_transition"
+        try:
+          mlm = build_transition_coreml(
+              layer_params,
+              mod_path,
+              (num_res, num_res),
+              compute_precision=self.compute_precision,
+              compute_units=self.compute_units,
+              ane_4d_layout=True,
+          )
+          self._models[(mod_path, layer_idx)] = mlm
+          compiled_count += 1
+          if self.inspect_first_layer_plan and layer_idx == 0:
+            self.compute_plans["pair_transition"] = inspect_compute_plan(
+                mlm, self.work_dir, f"hybrid_pair_transition_n{num_res}", self.compute_units
+            )
+        except Exception as exc:
+          failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+
+      for tri_name, eq in (
+          ("triangle_multiplication_outgoing", "ikc,jkc->ijc"),
+          ("triangle_multiplication_incoming", "kjc,kic->ijc"),
+      ):
+        if tri_name in self.enabled_subgraphs:
+          mod_path = f"{evoformer_prefix}/{tri_name}"
+          try:
+            mlm = build_triangle_mult_coreml(
+                layer_params,
+                mod_path,
+                num_res,
+                equation=eq,
+                compute_precision=self.compute_precision,
+                compute_units=self.compute_units,
+            )
+            self._models[(mod_path, layer_idx)] = mlm
+            compiled_count += 1
+            if self.inspect_first_layer_plan and layer_idx == 0:
+              self.compute_plans[tri_name] = inspect_compute_plan(
+                  mlm, self.work_dir, f"hybrid_{tri_name}_n{num_res}", self.compute_units
+              )
+          except Exception as exc:
+            failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+
+      if "msa_row_attention_with_pair_bias" in self.enabled_subgraphs and num_seq > 0:
+        mod_path = f"{evoformer_prefix}/msa_row_attention_with_pair_bias"
+        try:
+          mlm = build_msa_row_attention_coreml(
+              layer_params,
+              mod_path,
+              num_seq,
+              num_res,
+              compute_precision=self.compute_precision,
+              compute_units=self.compute_units,
+              ane_4d_layout=True,
+          )
+          self._models[(mod_path, layer_idx)] = mlm
+          compiled_count += 1
+          if self.inspect_first_layer_plan and layer_idx == 0:
+            self.compute_plans["msa_row_attention_with_pair_bias"] = inspect_compute_plan(
+                mlm, self.work_dir, f"hybrid_msa_row_attn_n{num_res}_s{num_seq}", self.compute_units
+            )
+        except Exception as exc:
+          failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
+
+    # StructureModule FoldIteration Transition MLP (weights shared across all 8 iterations!).
+    if "structure_transition" in self.enabled_subgraphs:
+      if f"{structure_prefix}/transition_layer_norm" in params:
+        try:
+          mlm = build_structure_transition_coreml(
+              params,
+              structure_prefix,
+              num_res,
+              num_layers=3,
+              compute_precision=self.compute_precision,
+              compute_units=self.compute_units,
+          )
+          self._models[(f"{structure_prefix}/transition", -1)] = mlm
+          compiled_count += 1
+          if self.inspect_first_layer_plan:
+            self.compute_plans["structure_transition"] = inspect_compute_plan(
+                mlm, self.work_dir, f"hybrid_structure_transition_n{num_res}", self.compute_units
+            )
+        except Exception as exc:
+          failed_subgraphs.append(f"{structure_prefix}/transition: {exc!r}")
+
+    self._compiled_shapes = (num_res, num_seq)
+    self.compile_stats = {
+        "num_res": num_res,
+        "num_seq": num_seq,
+        "num_evoformer_blocks": num_evoformer_blocks,
+        "compiled_models": compiled_count,
+        "compile_seconds": round(time.perf_counter() - t0, 3),
+        "precision": self.precision_name,
+        "compute_units": self.compute_units_name,
+        "work_dir": str(self.work_dir),
+        "failed_subgraphs": failed_subgraphs,
+    }
+    return self.compile_stats
+
+  def has_subgraph(self, module_path: str, layer_idx: Optional[int] = None) -> bool:
+    if layer_idx is None:
+      return (module_path, -1) in self._models or (module_path, 0) in self._models
+    return (module_path, int(layer_idx)) in self._models
+
+  def run_transition_2d(self, module_path: str, layer_idx: int, x: np.ndarray) -> np.ndarray:
+    """Runs 2D Transition [H, W, C] via 4D NCHW Core ML."""
+    mlm = self._models[(module_path, int(layer_idx))]
+    x_4d = np.array(np.transpose(x, (2, 0, 1))[None, ...], dtype=np.float32, copy=True, order="C")
+    out_4d = mlm.predict({"x": x_4d})["out"]
+    self.call_counts[module_path] = self.call_counts.get(module_path, 0) + 1
+    return np.array(np.transpose(out_4d[0], (1, 2, 0)), dtype=x.dtype, copy=True, order="C")
+
+  def run_triangle_mult(
+      self,
+      module_path: str,
+      layer_idx: int,
+      pair_act: np.ndarray,
+      pair_mask: np.ndarray,
+  ) -> np.ndarray:
+    """Runs TriangleMultiplication [N, N, C] via 4D NCHW Core ML."""
+    mlm = self._models[(module_path, int(layer_idx))]
+    x_4d = np.array(np.transpose(pair_act, (2, 0, 1))[None, ...], dtype=np.float32, copy=True, order="C")
+    m_4d = np.array(pair_mask[None, None, :, :], dtype=np.float32, copy=True, order="C")
+    out_4d = mlm.predict({"pair_act": x_4d, "pair_mask": m_4d})["out"]
+    self.call_counts[module_path] = self.call_counts.get(module_path, 0) + 1
+    return np.array(np.transpose(out_4d[0], (1, 2, 0)), dtype=pair_act.dtype, copy=True, order="C")
+
+  def run_structure_transition(self, module_path: str, act: np.ndarray) -> np.ndarray:
+    """Runs StructureModule FoldIteration Transition [N, C_s] via 4D NCHW Core ML."""
+    mlm = self._models[(module_path, -1)]
+    x_4d = np.array(act.T[None, :, None, :], dtype=np.float32, copy=True, order="C")
+    out_4d = mlm.predict({"x": x_4d})["out"]
+    self.call_counts[module_path] = self.call_counts.get(module_path, 0) + 1
+    return np.array(out_4d[0, :, 0, :].T, dtype=act.dtype, copy=True, order="C")
+
+  def run_msa_row_attention(
+      self,
+      module_path: str,
+      layer_idx: int,
+      msa_act: np.ndarray,
+      msa_mask: np.ndarray,
+      pair_act: np.ndarray,
+  ) -> np.ndarray:
+    """Runs MSARowAttentionWithPairBias via 4D NCHW Core ML."""
+    mlm = self._models[(module_path, int(layer_idx))]
+    m_4d = np.array(np.transpose(msa_act, (2, 0, 1))[None, ...], dtype=np.float32, copy=True, order="C")
+    mm_4d = np.array(msa_mask[None, None, :, :], dtype=np.float32, copy=True, order="C")
+    p_4d = np.array(np.transpose(pair_act, (2, 0, 1))[None, ...], dtype=np.float32, copy=True, order="C")
+    out_4d = mlm.predict({"msa_act": m_4d, "msa_mask": mm_4d, "pair_act": p_4d})["out"]
+    self.call_counts[module_path] = self.call_counts.get(module_path, 0) + 1
+    return np.array(np.transpose(out_4d[0], (1, 2, 0)), dtype=msa_act.dtype, copy=True, order="C")
+
+  def close(self) -> None:
+    """Releases compiled Core ML model references to free unified memory."""
+    self._models.clear()
+    self._compiled_shapes = None
+
+
+@contextlib.contextmanager
+def active_coreml_runtime(
+    runtime: Optional[CoreMLHybridRuntime],
+) -> Iterator[Optional[CoreMLHybridRuntime]]:
+  token = _ACTIVE_RUNTIME.set(runtime)
+  try:
+    yield runtime
+  finally:
+    _ACTIVE_RUNTIME.reset(token)
+
+
+def get_active_coreml_runtime() -> Optional[CoreMLHybridRuntime]:
+  return _ACTIVE_RUNTIME.get()

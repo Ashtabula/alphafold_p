@@ -91,6 +91,25 @@ def make_msa_features(msas: Sequence[parsers.Msa]) -> FeatureDict:
   return features
 
 
+def make_empty_template_features(num_res: int) -> FeatureDict:
+  """Constructs valid empty template features for template-free inference."""
+  return {
+      'template_aatype': np.zeros(
+          (0, num_res, len(residue_constants.restypes_with_x_and_gap)),
+          dtype=np.float32,
+      ),
+      'template_all_atom_masks': np.zeros(
+          (0, num_res, residue_constants.atom_type_num), dtype=np.float32
+      ),
+      'template_all_atom_positions': np.zeros(
+          (0, num_res, residue_constants.atom_type_num, 3), dtype=np.float32
+      ),
+      'template_domain_names': np.zeros((0,), dtype=object),
+      'template_sequence': np.zeros((0,), dtype=object),
+      'template_sum_probs': np.zeros((0, 1), dtype=np.float32),
+  }
+
+
 def run_msa_tool(
     msa_runner,
     input_fasta_path: str,
@@ -101,6 +120,11 @@ def run_msa_tool(
 ) -> Mapping[str, Any]:
   """Runs an MSA tool, checking if output already exists first."""
   if not use_precomputed_msas or not os.path.exists(msa_out_path):
+    if msa_runner is None:
+      raise FileNotFoundError(
+          f'Precomputed MSA file not found at {msa_out_path} and no local '
+          'MSA tool/database was configured.'
+      )
     if msa_format == 'sto' and max_sto_sequences is not None:
       result = msa_runner.query(input_fasta_path, max_sto_sequences)[0]  # pytype: disable=wrong-arg-count
     else:
@@ -126,16 +150,16 @@ class DataPipeline:
   def __init__(
       self,
       *,
-      jackhmmer_binary_path: str,
-      hhblits_binary_path: str,
-      uniref90_database_path: str,
-      mgnify_database_path: str,
-      bfd_database_path: Optional[str],
-      uniref30_database_path: Optional[str],
-      small_bfd_database_path: Optional[str],
-      template_searcher: TemplateSearcher,
-      template_featurizer: templates.TemplateHitFeaturizer,
-      use_small_bfd: bool,
+      jackhmmer_binary_path: Optional[str] = None,
+      hhblits_binary_path: Optional[str] = None,
+      uniref90_database_path: Optional[str] = None,
+      mgnify_database_path: Optional[str] = None,
+      bfd_database_path: Optional[str] = None,
+      uniref30_database_path: Optional[str] = None,
+      small_bfd_database_path: Optional[str] = None,
+      template_searcher: Optional[TemplateSearcher] = None,
+      template_featurizer: Optional[templates.TemplateHitFeaturizer] = None,
+      use_small_bfd: bool = False,
       mgnify_max_hits: int = 501,
       uniref_max_hits: int = 10000,
       use_precomputed_msas: bool = False,
@@ -143,27 +167,39 @@ class DataPipeline:
   ):
     """Initializes the data pipeline."""
     self._use_small_bfd = use_small_bfd
-    self.jackhmmer_uniref90_runner = jackhmmer.Jackhmmer(
-        binary_path=jackhmmer_binary_path,
-        database_path=uniref90_database_path,
-        n_cpu=msa_tools_n_cpu,
+    self.jackhmmer_uniref90_runner = (
+        jackhmmer.Jackhmmer(
+            binary_path=jackhmmer_binary_path,
+            database_path=uniref90_database_path,
+            n_cpu=msa_tools_n_cpu,
+        )
+        if (jackhmmer_binary_path and uniref90_database_path)
+        else None
     )
+    self.jackhmmer_small_bfd_runner = None
+    self.hhblits_bfd_uniref_runner = None
     if use_small_bfd:
-      self.jackhmmer_small_bfd_runner = jackhmmer.Jackhmmer(
-          binary_path=jackhmmer_binary_path,
-          database_path=small_bfd_database_path,
-          n_cpu=msa_tools_n_cpu,
-      )
+      if jackhmmer_binary_path and small_bfd_database_path:
+        self.jackhmmer_small_bfd_runner = jackhmmer.Jackhmmer(
+            binary_path=jackhmmer_binary_path,
+            database_path=small_bfd_database_path,
+            n_cpu=msa_tools_n_cpu,
+        )
     else:
-      self.hhblits_bfd_uniref_runner = hhblits.HHBlits(
-          binary_path=hhblits_binary_path,
-          databases=[bfd_database_path, uniref30_database_path],
-          n_cpu=msa_tools_n_cpu,
-      )
-    self.jackhmmer_mgnify_runner = jackhmmer.Jackhmmer(
-        binary_path=jackhmmer_binary_path,
-        database_path=mgnify_database_path,
-        n_cpu=msa_tools_n_cpu,
+      if hhblits_binary_path and bfd_database_path and uniref30_database_path:
+        self.hhblits_bfd_uniref_runner = hhblits.HHBlits(
+            binary_path=hhblits_binary_path,
+            databases=[bfd_database_path, uniref30_database_path],
+            n_cpu=msa_tools_n_cpu,
+        )
+    self.jackhmmer_mgnify_runner = (
+        jackhmmer.Jackhmmer(
+            binary_path=jackhmmer_binary_path,
+            database_path=mgnify_database_path,
+            n_cpu=msa_tools_n_cpu,
+        )
+        if (jackhmmer_binary_path and mgnify_database_path)
+        else None
     )
     self.template_searcher = template_searcher
     self.template_featurizer = template_featurizer
@@ -185,88 +221,139 @@ class DataPipeline:
     num_res = len(input_sequence)
 
     uniref90_out_path = os.path.join(msa_output_dir, 'uniref90_hits.sto')
-    jackhmmer_uniref90_result = run_msa_tool(
-        msa_runner=self.jackhmmer_uniref90_runner,
-        input_fasta_path=input_fasta_path,
-        msa_out_path=uniref90_out_path,
-        msa_format='sto',
-        use_precomputed_msas=self.use_precomputed_msas,
-        max_sto_sequences=self.uniref_max_hits,
-    )
     mgnify_out_path = os.path.join(msa_output_dir, 'mgnify_hits.sto')
-    jackhmmer_mgnify_result = run_msa_tool(
-        msa_runner=self.jackhmmer_mgnify_runner,
-        input_fasta_path=input_fasta_path,
-        msa_out_path=mgnify_out_path,
-        msa_format='sto',
-        use_precomputed_msas=self.use_precomputed_msas,
-        max_sto_sequences=self.mgnify_max_hits,
-    )
+    single_a3m_path = os.path.join(msa_output_dir, 'msa.a3m')
 
-    msa_for_templates = jackhmmer_uniref90_result['sto']
-    msa_for_templates = parsers.deduplicate_stockholm_msa(msa_for_templates)
-    msa_for_templates = parsers.remove_empty_columns_from_stockholm_msa(
-        msa_for_templates
-    )
+    msas_list = []
+    jackhmmer_uniref90_result = None
+    uniref90_msa = None
+    mgnify_msa = None
+    bfd_msa = None
 
-    if self.template_searcher.input_format == 'sto':
-      pdb_templates_result = self.template_searcher.query(msa_for_templates)
-    elif self.template_searcher.input_format == 'a3m':
-      uniref90_msa_as_a3m = parsers.convert_stockholm_to_a3m(msa_for_templates)
-      pdb_templates_result = self.template_searcher.query(uniref90_msa_as_a3m)
+    # Precomputed single-file A3M shortcut (e.g., ColabFold/MMseqs2 msa.a3m)
+    # when standard 3-database outputs are not all present and no local DBs exist.
+    if (
+        self.use_precomputed_msas
+        and os.path.exists(single_a3m_path)
+        and not os.path.exists(uniref90_out_path)
+        and self.jackhmmer_uniref90_runner is None
+    ):
+      logging.info('Reading single precomputed A3M MSA from %s', single_a3m_path)
+      with open(single_a3m_path, 'r') as f:
+        single_msa = parsers.parse_a3m(f.read())
+      msas_list.append(single_msa)
     else:
-      raise ValueError(
-          'Unrecognized template input format: '
-          f'{self.template_searcher.input_format}'
+      if os.path.exists(uniref90_out_path) or self.jackhmmer_uniref90_runner is not None:
+        jackhmmer_uniref90_result = run_msa_tool(
+            msa_runner=self.jackhmmer_uniref90_runner,
+            input_fasta_path=input_fasta_path,
+            msa_out_path=uniref90_out_path,
+            msa_format='sto',
+            use_precomputed_msas=self.use_precomputed_msas,
+            max_sto_sequences=self.uniref_max_hits,
+        )
+        uniref90_msa = parsers.parse_stockholm(jackhmmer_uniref90_result['sto'])
+        msas_list.append(uniref90_msa)
+
+      if os.path.exists(mgnify_out_path) or self.jackhmmer_mgnify_runner is not None:
+        jackhmmer_mgnify_result = run_msa_tool(
+            msa_runner=self.jackhmmer_mgnify_runner,
+            input_fasta_path=input_fasta_path,
+            msa_out_path=mgnify_out_path,
+            msa_format='sto',
+            use_precomputed_msas=self.use_precomputed_msas,
+            max_sto_sequences=self.mgnify_max_hits,
+        )
+        mgnify_msa = parsers.parse_stockholm(jackhmmer_mgnify_result['sto'])
+        msas_list.append(mgnify_msa)
+
+      if self._use_small_bfd:
+        bfd_out_path = os.path.join(msa_output_dir, 'small_bfd_hits.sto')
+        if os.path.exists(bfd_out_path) or self.jackhmmer_small_bfd_runner is not None:
+          jackhmmer_small_bfd_result = run_msa_tool(
+              msa_runner=self.jackhmmer_small_bfd_runner,
+              input_fasta_path=input_fasta_path,
+              msa_out_path=bfd_out_path,
+              msa_format='sto',
+              use_precomputed_msas=self.use_precomputed_msas,
+          )
+          bfd_msa = parsers.parse_stockholm(jackhmmer_small_bfd_result['sto'])
+          msas_list.append(bfd_msa)
+      else:
+        bfd_out_path = os.path.join(msa_output_dir, 'bfd_uniref_hits.a3m')
+        if os.path.exists(bfd_out_path) or self.hhblits_bfd_uniref_runner is not None:
+          hhblits_bfd_uniref_result = run_msa_tool(
+              msa_runner=self.hhblits_bfd_uniref_runner,
+              input_fasta_path=input_fasta_path,
+              msa_out_path=bfd_out_path,
+              msa_format='a3m',
+              use_precomputed_msas=self.use_precomputed_msas,
+          )
+          bfd_msa = parsers.parse_a3m(hhblits_bfd_uniref_result['a3m'])
+          msas_list.append(bfd_msa)
+
+    if not msas_list:
+      raise FileNotFoundError(
+          f'No precomputed MSA files found in {msa_output_dir} (checked '
+          'msa.a3m, uniref90_hits.sto, mgnify_hits.sto, small_bfd_hits.sto, '
+          'bfd_uniref_hits.a3m) and no local MSA databases configured.'
       )
 
-    pdb_hits_out_path = os.path.join(
-        msa_output_dir, f'pdb_hits.{self.template_searcher.output_format}'
-    )
-    with open(pdb_hits_out_path, 'w') as f:
-      f.write(pdb_templates_result)
-
-    uniref90_msa = parsers.parse_stockholm(jackhmmer_uniref90_result['sto'])
-    mgnify_msa = parsers.parse_stockholm(jackhmmer_mgnify_result['sto'])
-
-    pdb_template_hits = self.template_searcher.get_template_hits(
-        output_string=pdb_templates_result, input_sequence=input_sequence
-    )
-
-    if self._use_small_bfd:
-      bfd_out_path = os.path.join(msa_output_dir, 'small_bfd_hits.sto')
-      jackhmmer_small_bfd_result = run_msa_tool(
-          msa_runner=self.jackhmmer_small_bfd_runner,
-          input_fasta_path=input_fasta_path,
-          msa_out_path=bfd_out_path,
-          msa_format='sto',
-          use_precomputed_msas=self.use_precomputed_msas,
+    # Template search & featurization (optional when template_searcher/featurizer is None).
+    if self.template_searcher is not None and self.template_featurizer is not None:
+      pdb_hits_out_path = os.path.join(
+          msa_output_dir, f'pdb_hits.{self.template_searcher.output_format}'
       )
-      bfd_msa = parsers.parse_stockholm(jackhmmer_small_bfd_result['sto'])
+      if self.use_precomputed_msas and os.path.exists(pdb_hits_out_path):
+        logging.warning('Reading precomputed template hits from %s', pdb_hits_out_path)
+        with open(pdb_hits_out_path, 'r') as f:
+          pdb_templates_result = f.read()
+      else:
+        if jackhmmer_uniref90_result is None:
+          raise ValueError(
+              'Template search requires uniref90_hits.sto when '
+              'pdb_hits is not precomputed.'
+          )
+        msa_for_templates = jackhmmer_uniref90_result['sto']
+        msa_for_templates = parsers.deduplicate_stockholm_msa(msa_for_templates)
+        msa_for_templates = parsers.remove_empty_columns_from_stockholm_msa(
+            msa_for_templates
+        )
+        if self.template_searcher.input_format == 'sto':
+          pdb_templates_result = self.template_searcher.query(msa_for_templates)
+        elif self.template_searcher.input_format == 'a3m':
+          uniref90_msa_as_a3m = parsers.convert_stockholm_to_a3m(msa_for_templates)
+          pdb_templates_result = self.template_searcher.query(uniref90_msa_as_a3m)
+        else:
+          raise ValueError(
+              'Unrecognized template input format: '
+              f'{self.template_searcher.input_format}'
+          )
+        with open(pdb_hits_out_path, 'w') as f:
+          f.write(pdb_templates_result)
+
+      pdb_template_hits = self.template_searcher.get_template_hits(
+          output_string=pdb_templates_result, input_sequence=input_sequence
+      )
+      templates_features = self.template_featurizer.get_templates(
+          query_sequence=input_sequence, hits=pdb_template_hits
+      ).features
     else:
-      bfd_out_path = os.path.join(msa_output_dir, 'bfd_uniref_hits.a3m')
-      hhblits_bfd_uniref_result = run_msa_tool(
-          msa_runner=self.hhblits_bfd_uniref_runner,
-          input_fasta_path=input_fasta_path,
-          msa_out_path=bfd_out_path,
-          msa_format='a3m',
-          use_precomputed_msas=self.use_precomputed_msas,
-      )
-      bfd_msa = parsers.parse_a3m(hhblits_bfd_uniref_result['a3m'])
-
-    templates_result = self.template_featurizer.get_templates(
-        query_sequence=input_sequence, hits=pdb_template_hits
-    )
+      logging.info('Template search disabled or unconfigured; using empty template features.')
+      templates_features = make_empty_template_features(num_res)
 
     sequence_features = make_sequence_features(
         sequence=input_sequence, description=input_description, num_res=num_res
     )
 
-    msa_features = make_msa_features((uniref90_msa, bfd_msa, mgnify_msa))
+    msa_features = make_msa_features(tuple(msas_list))
 
-    logging.info('Uniref90 MSA size: %d sequences.', len(uniref90_msa))
-    logging.info('BFD MSA size: %d sequences.', len(bfd_msa))
-    logging.info('MGnify MSA size: %d sequences.', len(mgnify_msa))
+    if uniref90_msa is not None:
+      logging.info('Uniref90 MSA size: %d sequences.', len(uniref90_msa))
+    if bfd_msa is not None:
+      logging.info('BFD MSA size: %d sequences.', len(bfd_msa))
+    if mgnify_msa is not None:
+      logging.info('MGnify MSA size: %d sequences.', len(mgnify_msa))
     logging.info(
         'Final (deduplicated) MSA size: %d sequences.',
         msa_features['num_alignments'][0],
@@ -274,7 +361,7 @@ class DataPipeline:
     logging.info(
         'Total number of templates (NB: this can include bad '
         'templates and is later filtered to top 4): %d.',
-        templates_result.features['template_domain_names'].shape[0],
+        templates_features['template_domain_names'].shape[0],
     )
 
-    return {**sequence_features, **msa_features, **templates_result.features}
+    return {**sequence_features, **msa_features, **templates_features}
