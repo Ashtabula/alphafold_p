@@ -1,0 +1,6 @@
+{
+  "build": ".loop/runtime/direct",
+  "dependency_build": "/absolute/path/to/verified/installation/build",
+  "python": "/absolute/path/to/verified/installation/build/cleanroom/venv/bin/python",
+  "control": "/absolute/path/to/archived/parity-c7-cli-gpu"
+}

@@ -25,6 +25,26 @@ import sys
 import time
 from typing import Any, Callable, Dict, Union
 
+# Native binding selection must precede the model's Core ML imports. The flag
+# remains opt-in, and absent binaries leave the stock fp32 stack contract intact.
+if __name__ == '__main__' and any(arg in (
+    '--coreml_experimental_fp16_bridge', '--coreml_experimental_fp16_bridge=true',
+    '--coreml_experimental_native_main', '--coreml_experimental_native_main=true')
+    for arg in sys.argv[1:]):
+  from alphafold.model.macos_coreml_stack_builder import enable_native_fp16_bridge, bridge_build_root
+  if not bridge_build_root():
+    raise ValueError('Experimental bridge requires a verified bridge installation')
+  native_main = any(
+      arg in ('--coreml_experimental_native_main', '--coreml_experimental_native_main=true')
+      for arg in sys.argv[1:])
+  if 'coremltools' in sys.modules:
+    from alphafold.model.macos_coreml_stack_builder import native_main_available, native_fp16_available
+    available = native_main_available if native_main else native_fp16_available
+    if not available(sys.modules['coremltools']):
+      raise ValueError('Requested native bridge is not active')
+  elif enable_native_fp16_bridge(bridge_build_root(), native_main=native_main) is None:
+    raise ValueError('Requested native bridge is unavailable')
+
 from absl import app
 from absl import flags
 from absl import logging
@@ -280,6 +300,15 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_boolean('coreml_compact_main_msa', False,
                      'Experimental guarded Main MSA padding compaction; opt-in only.')
+flags.DEFINE_boolean('coreml_experimental_ane_main_stack', False,
+                     'Experimental ANE Main MLP stack; requires use_coreml and '
+                     'coreml_compact_main_msa. Builds models from runtime weights.')
+flags.DEFINE_boolean('coreml_experimental_fp16_bridge', False,
+                     'Explicitly load the hash-verified task-local experimental '
+                     'fp16 binding before Core ML imports; missing binding uses fp32.')
+flags.DEFINE_boolean('coreml_experimental_native_main', False,
+                     'Rank 1 folded MSA two-slot native Main loop; requires '
+                     'experimental ANE Main stack and verified native bridge.')
 flags.DEFINE_enum(
     'coreml_compute_units',
     'CPU_AND_GPU',
@@ -456,6 +485,15 @@ def predict_structure(
     )
     t_diff = time.time() - t_0
     timings[f'predict_and_compile_{model_name}'] = t_diff
+    prepare_s = getattr(model_runner, 'last_coreml_prepare_s', None)
+    if isinstance(prepare_s, (float, int)):
+      runtime = getattr(model_runner, '_coreml_runtime', None)
+      lazy_prepare = runtime.compile_stats.get('compact_prepare_s', {}) if runtime else {}
+      lazy_s = sum(lazy_prepare.values())
+      timings[f'coreml_prepare_{model_name}'] = prepare_s + lazy_s
+      timings[f'coreml_compact_lazy_prepare_{model_name}'] = lazy_s
+      timings[f'predict_and_jax_compile_{model_name}'] = (
+          t_diff - prepare_s - lazy_s)
     logging.info(
         'Total JAX model %s on %s predict time (includes compilation time, see'
         ' --benchmark): %.1fs',
@@ -775,6 +813,8 @@ def main(argv):
         coreml_precision=FLAGS.coreml_precision,
         coreml_compute_units=FLAGS.coreml_compute_units,
         coreml_compact_main_msa=FLAGS.coreml_compact_main_msa,
+        coreml_experimental_ane_main_stack=FLAGS.coreml_experimental_ane_main_stack,
+        coreml_experimental_native_main=FLAGS.coreml_experimental_native_main,
     )
 
   for model_name in model_names:
@@ -826,7 +866,7 @@ def main(argv):
     )
 
 
-if __name__ == '__main__':
+def run_cli():
   flags.mark_flags_as_required([
       'fasta_paths',
       'output_dir',
@@ -834,4 +874,15 @@ if __name__ == '__main__':
       'use_gpu_relax',
   ])
 
-  app.run(main)
+  from alphafold.model.macos_coreml_resources import CoreMLResourceError
+  from alphafold.model.macos_coreml_numerics import CoreMLNumericalRangeError
+  try:
+    app.run(main)
+  except (CoreMLResourceError, CoreMLNumericalRangeError) as exc:
+    import sys
+    print(json.dumps(exc.diagnostic, sort_keys=True), file=sys.stderr, flush=True)
+    raise SystemExit(exc.exit_code)
+
+
+if __name__ == '__main__':
+  run_cli()

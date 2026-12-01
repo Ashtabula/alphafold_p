@@ -16,6 +16,7 @@
 
 import copy
 import sys
+import time
 from typing import Any, Mapping, Optional, Sequence
 
 from absl import logging
@@ -93,8 +94,16 @@ class RunModel:
       coreml_subgraphs: Optional[Sequence[str]] = None,
       coreml_work_dir: Optional[str] = None,
       coreml_compact_main_msa: bool = False,
+      coreml_experimental_ane_main_stack: bool = False,
+      coreml_experimental_native_main: bool = False,
   ):
     self.config = copy.deepcopy(config)
+    if coreml_experimental_native_main and not coreml_experimental_ane_main_stack:
+      raise ValueError('Native Main requires experimental ANE Main stack')
+    if coreml_experimental_ane_main_stack and not use_coreml:
+      raise ValueError('Experimental ANE Main stack requires use_coreml')
+    if coreml_experimental_ane_main_stack and self.config.model.global_config.multimer_mode:
+      raise ValueError('Experimental ANE Main stack supports monomer architecture only')
     if subbatch_size is not None:
       self.config.model.global_config.subbatch_size = int(subbatch_size)
     self.params = params
@@ -114,6 +123,8 @@ class RunModel:
             enabled_subgraphs=subgraphs,
             work_dir=coreml_work_dir,
             compact_main_msa=coreml_compact_main_msa,
+            experimental_ane_main_stack=coreml_experimental_ane_main_stack,
+            experimental_native_main=coreml_experimental_native_main,
         )
       else:
         logging.warning(
@@ -237,6 +248,8 @@ class RunModel:
         and _macos_coreml is not None
     ):
       result = None
+      # Callback failures belong to this prediction, including preparation.
+      self._coreml_runtime.last_runtime_error = None
       try:
         evo_cfg = self.config.model.embeddings_and_evoformer
         seq_mask = feat.get('seq_mask')
@@ -258,13 +271,35 @@ class RunModel:
             else 0
         )
         if num_res > 0:
+          preparation_start = time.perf_counter()
+          expected_main_seq=num_seq
+          if (getattr(self._coreml_runtime,'compact_main_msa',False) and
+              not evo_cfg.template.enabled and 'msa_mask' in feat):
+            masks=np.asarray(feat['msa_mask']).reshape((-1,num_seq,num_res))
+            depths=[]
+            for mask in masks:
+              active=np.any(mask!=0,axis=-1)
+              eligible=(active[0] and np.all(np.any(mask!=0,axis=0)) and np.all(np.isin(mask,(0,1))))
+              depths.append(min(num_seq,int(active.sum())+1) if eligible else num_seq)
+            expected_main_seq=max(depths)
+          ec=evo_cfg.evoformer
+          self._coreml_runtime.main_stack_heads=dict(
+              row=int(ec.msa_row_attention_with_pair_bias.num_head),
+              col=int(ec.msa_column_attention.num_head),
+              tri_start=int(ec.triangle_attention_starting_node.num_head),
+              tri_end=int(ec.triangle_attention_ending_node.num_head))
+          self._coreml_runtime.main_stack_architecture_unsupported=(
+              'outer_product_mean.first' if ec.outer_product_mean.first else None)
           self._coreml_runtime.prepare(
               self.params,
               num_res=num_res,
               num_seq=num_seq,
               num_extra_seq=num_extra_seq,
               num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
+              templates_enabled=bool(evo_cfg.template.enabled),
+              expected_main_seq=expected_main_seq,
           )
+          self.last_coreml_prepare_s = time.perf_counter() - preparation_start
         generation = self._coreml_runtime.preparation_generation
         # Dispatch availability is selected while tracing. Include preparation
         # generation in the static JIT key instead of destroying executables
@@ -280,6 +315,38 @@ class RunModel:
           self._coreml_runtime.last_runtime_error = None
           raise err
       except Exception as exc:  # pylint: disable=broad-except
+        from alphafold.model.macos_coreml_numerics import CoreMLNumericalRangeError
+        numerical_error=getattr(self._coreml_runtime,'last_runtime_error',None)
+        if isinstance(exc,CoreMLNumericalRangeError) or isinstance(numerical_error,CoreMLNumericalRangeError):
+          self._coreml_runtime.last_runtime_error=None
+          try:
+            jax.effects_barrier()
+          except Exception:
+            pass
+          if isinstance(exc,CoreMLNumericalRangeError):
+            raise
+          raise numerical_error from exc
+        from alphafold.model.macos_coreml_resources import CoreMLResourceError, resource_failure
+        failure = resource_failure(exc,
+            shape=(locals().get('num_seq'), locals().get('num_res'), locals().get('num_extra_seq')),
+            stage='hybrid_prediction')
+        if failure is not None:
+          self._coreml_runtime.last_runtime_error = failure
+        resource_error = getattr(self._coreml_runtime, 'last_runtime_error', None)
+        if resource_error is not None and not isinstance(resource_error, CoreMLResourceError):
+          resource_error = resource_failure(resource_error,
+              shape=(locals().get('num_seq'),locals().get('num_res'),locals().get('num_extra_seq')),
+              stage='hybrid_callback')
+        if isinstance(exc, CoreMLResourceError) or isinstance(resource_error, CoreMLResourceError):
+          self._coreml_runtime.last_runtime_error = None
+          if result is not None:
+            try:
+              jax.effects_barrier()
+            except Exception:  # pylint: disable=broad-except
+              pass
+          if isinstance(exc, CoreMLResourceError):
+            raise
+          raise resource_error from exc
         if result is not None:
           for leaf in tree.leaves(result):
             try:

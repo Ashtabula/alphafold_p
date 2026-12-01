@@ -2319,7 +2319,30 @@ class EmbeddingsAndEvoformer(hk.Module):
     evoformer_stack = layer_stack.layer_stack(c.evoformer_num_block)(
         evoformer_fn
     )
-    evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
+    rt = _get_active_coreml_runtime()
+    surgical_stack = getattr(rt, 'surgical_main_stack', None)
+    stack_path = evoformer_iteration.module_name
+    if (surgical_stack is not None and not is_training and not hk.running_init()
+        and not c.template.enabled
+        and not c.evoformer.outer_product_mean.first
+        and surgical_stack.eligible(stack_path, evoformer_input['msa'].shape,
+                                    evoformer_input['pair'].shape, c.evoformer_num_block)):
+      # Masks are loop invariants. One callback encloses all Main layers;
+      # Extra, templates and the structure module keep their original paths.
+      msa_entry, pair_entry = evoformer_input['msa'], evoformer_input['pair']
+      stack_dtype = jnp.float16 if surgical_stack.dtype == np.float16 else jnp.float32
+      def _stack_cb(m, mm, z, pm, original_m, original_z):
+        return surgical_stack(stack_path, m, mm, z, pm, original_entry=(original_m, original_z))
+      msa_stack, pair_stack = jax.pure_callback(_stack_cb,
+          (jax.ShapeDtypeStruct(msa_entry.shape, stack_dtype),
+           jax.ShapeDtypeStruct(pair_entry.shape, stack_dtype)),
+          msa_entry.astype(stack_dtype), evoformer_masks['msa'],
+          pair_entry.astype(stack_dtype), evoformer_masks['pair'], msa_entry, pair_entry)
+      evoformer_output = dict(msa=msa_stack.astype(msa_entry.dtype),
+                              pair=pair_stack.astype(pair_entry.dtype))
+      for _ in range(c.evoformer_num_block):safe_key, _ = safe_key.split()
+    else:
+      evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
 
     msa_activations = evoformer_output['msa']
     pair_activations = evoformer_output['pair']

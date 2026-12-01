@@ -1,0 +1,8 @@
+.loop/
+direct_run.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+CLEANROOM.md
+alphafold/common/stereo_chemical_props.txt
