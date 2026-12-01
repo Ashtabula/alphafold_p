@@ -31,6 +31,8 @@ def main():
   parser.add_argument('--surgical-stack-report',help='Explicit compiler-clean dynamic three-model stack probe report')
   parser.add_argument('--surgical-stack-gpu',action='store_true',help='Equal-contract stack: switch only MSA transition to GPU')
   parser.add_argument('--native-fp16-bridge',action='store_true')
+  parser.add_argument('--native-main-report',help='Explicit new native handoff candidate report; disabled by default')
+  parser.add_argument('--native-main-gpu',action='store_true')
   parser.add_argument('--surgical-stack-fp32-report',help='Automatic stock-compatible fallback when native fp16 bridge is absent')
   parser.add_argument('--stack-intermediates',action='store_true',help='Separate untimed post-Evoformer capture')
   parser.add_argument('--backend', choices=['cpu', 'c1', 'c2', 'ane'], default='c2')
@@ -55,6 +57,11 @@ def main():
     from scripts.parity_environment import configure
     configure()
   report_bridge=None
+  if args.native_main_report:
+    if args.surgical_stack_report or args.surgical_main or not args.compact_main_msa or args.backend!='c2':
+      parser.error('Native Main requires exclusive compact c2 stack')
+    from scripts.fp16_bridge import enable
+    report_bridge=enable(Path(os.environ['LOOP_BUILD_ROOT']),native_main=True)
   if args.native_fp16_bridge:
     from scripts.fp16_bridge import enable
     try:report_bridge=enable(Path(os.environ['LOOP_BUILD_ROOT']))
@@ -173,6 +180,14 @@ def main():
                  num_extra_seq=feat['extra_msa'].shape[-2],
                  num_evoformer_blocks=cfg.model.embeddings_and_evoformer.evoformer_num_block)
       report['coreml_compile_stats'] = rt.compile_stats
+      if args.native_main_report:
+        from scripts.native_main_integration import load
+        candidate=json.loads(Path(args.native_main_report).read_text())
+        start_stack=time.perf_counter()
+        surgical=load(rt,candidate,gpu=args.native_main_gpu)
+        rt.surgical_main_stack=surgical
+        report.update(surgical_stack_load_s=time.perf_counter()-start_stack,experimental_bridge=report_bridge,
+            native_main_candidate=str(args.native_main_report),native_main_gpu=args.native_main_gpu)
       if args.surgical_stack_report:
         if not args.compact_main_msa or args.backend!='c2' or args.surgical_main or args.pair_diagnostic:
           raise ValueError('Stack requires compact c2 without another experiment')

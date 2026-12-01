@@ -5,9 +5,9 @@ from pathlib import Path
 import sys
 
 
-def enable(build):
+def enable(build, *, native_main=False):
   if 'coremltools' in sys.modules:raise RuntimeError('Bridge must be selected before Core ML imports')
-  work=Path(build)/'parity-c5-fp16-bridge'
+  work=Path(build)/('native-main' if native_main else 'parity-c5-fp16-bridge')
   gate=json.loads((work/'build-gate.json').read_text())
   if gate['status']!='PASS' or not all(gate['gates'].values()):raise ValueError('Native bridge build failed')
   target=work/'site/coremltools/libcoremlpython.so'
