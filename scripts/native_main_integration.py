@@ -21,10 +21,16 @@ def load(runtime,report,*,gpu=False):
   paths={p for p,i in keys}
   if len(paths)!=1:raise ValueError('Native Main loop requires one explicit Main parameter path')
   path=next(iter(paths))
-  if {i for p,i in keys}!=set(range(48)):raise ValueError('All 48 layer weight slices required')
-  stack=SurgicalMainStack(runtime,{},names,dtype=np.float16,weight_dtype=np.float16,layers=48)
+  layers=len(keys)
+  if {i for p,i in keys}!=set(range(layers)):raise ValueError('All contiguous layer weight slices required')
+  stack=SurgicalMainStack(runtime,{},names,dtype=np.float16,weight_dtype=np.float16,layers=layers)
+  package=items['row_col']['compiled_path'].replace('.mlmodelc','.mlpackage')
+  spec=ct.models.utils.load_spec(package+'/Data/com.apple.CoreML/model.mlmodel')
+  constraints={v.name:tuple(v.type.multiArrayType.shape) for v in spec.description.input}
+  stack.compact_shape=constraints['msa_act']
+  stack.compiled_pair_shape=constraints['pair_act']
   args=report['arguments'];staged=[]
-  for i in range(48):
+  for i in range(layers):
     raw={**runtime._msa_opm_weights[(path,i)],**runtime._pair_weights[(path,i)]}
     if args['lowering'].startswith('folded'):
       w=np.asarray(raw['mt_t1_w'],np.float32)

@@ -31,34 +31,44 @@ def test_native_builder_wires_rank1_and_missing_bridge_fp32(tmp_path,monkeypatch
   import coremltools as ct
   from types import SimpleNamespace
   from alphafold.model import macos_coreml_stack_builder as b,macos_coreml_heterogeneous as h
+  from alphafold.model import macos_coreml_shapes as shapes
+  original_admit=shapes.admit
+  monkeypatch.setattr(shapes,'admit',lambda estimate:original_admit(
+      estimate,memory=dict(total=16*1024**3,available=8*1024**3)))
   from coremltools.models.compute_plan import MLComputePlan
   import coremltools.libcoremlpython as lib
   raw={k:np.ones(shape,np.float32) for k,shape in (
-      ('mt_t1_w',(2,4)),('mt_t1_b',(4,)),('mt_ln_s',(2,)),('mt_ln_b',(2,)))}
+      ('mt_t1_w',(2,4)),('mt_t1_b',(4,)),('mt_ln_s',(2,)),('mt_ln_b',(2,)),
+      ('mr_qn_s',(1,1,2)),('mr_fn_s',(1,1,2)),('mr_fb_w',(2,1)),('op_lp_w',(2,1)))}
   runtime=SimpleNamespace(experimental_native_main=True,work_dir=tmp_path,compile_stats={},
       compute_precision=ct.precision.FLOAT16,_msa_opm_weights={('main',i):raw for i in range(48)},
-      _pair_weights={('main',i):{} for i in range(48)},run_evoformer_block_fused=lambda *a:None)
+      _pair_weights={('main',i):{'tas_fb_w':np.ones((2,1)), 'tae_fb_w':np.ones((2,1))} for i in range(48)},run_evoformer_block_fused=lambda *a:None)
   calls=[]
   class Graph:
     def save(self,path):pass
     def get_compiled_model_path(self):raise RuntimeError('Graph was not loaded or compiled')
     def get_spec(self):return SimpleNamespace(description=SimpleNamespace(input=[SimpleNamespace(name='mt_t1_w'),SimpleNamespace(name='mt_t1_b')]))
   monkeypatch.setattr(h,'build_stage',lambda *a,**kw:(calls.append(kw) or Graph()))
-  monkeypatch.setattr(ct.models.utils,'compile_model',lambda p,destination_path:destination_path)
+  def compile_model(path,destination_path):
+    from pathlib import Path
+    directory=Path(destination_path);directory.mkdir();(directory/'model.bin').write_bytes(b'compiled fixture')
+    return destination_path
+  monkeypatch.setattr(ct.models.utils,'compile_model',compile_model)
   monkeypatch.setattr(ct.models,'CompiledMLModel',lambda *a,**kw:object())
   ops=[SimpleNamespace(operator_name='matmul') for _ in range(7)]
   plan=SimpleNamespace(model_structure=SimpleNamespace(program=SimpleNamespace(functions={'main':SimpleNamespace(block=SimpleNamespace(operations=ops))})),
       get_compute_device_usage_for_mlprogram_operation=lambda op:SimpleNamespace(preferred_compute_device=type('MLNeuralEngineComputeDevice',(),{})()))
   monkeypatch.setattr(MLComputePlan,'load_from_path',lambda *a,**kw:plan)
   monkeypatch.setattr(b,'native_main_available',lambda ct:False)
-  stack=b.build_stack(runtime)
-  assert stack.native_runner is None and stack.dtype==np.float32
+  with pytest.raises(ValueError,match='bridge unavailable'):b.build_stack(runtime)
   calls.clear();monkeypatch.setattr(b,'native_main_available',lambda ct:True)
   binary=tmp_path/'libcoremlpython.so';binary.write_bytes(b'test identity mocked separately')
   monkeypatch.setattr(ct,'__file__',str(tmp_path/'__init__.py'))
   native=[]
   monkeypatch.setattr(lib,'_NativeMainStack',lambda *a:(native.append(a) or object()),raising=False)
-  stack=b.build_stack(runtime)
+  cache=b.build_stack(runtime)
+  shape=(5,17,2,2,48)
+  stack=cache.resolver(shape,cache.identity(shape))
   assert stack.native_runner is not None and stack.native_parameter_path=='main'
   assert native[0][2:]==(False,True,False,True)
   assert len(native[0][1])==48
@@ -91,7 +101,7 @@ def test_native_failure_restarts_full_stack_from_original_entry(monkeypatch,fail
   np.testing.assert_array_equal(rt.seen[0][1],m);np.testing.assert_array_equal(rt.seen[0][2],z)
   np.testing.assert_array_equal(m,before[0]);np.testing.assert_array_equal(z,before[1])
   assert all(not v[3] for v in rt.seen)
-  assert stack.disabled and len(stack.fallbacks)==1 and not rt.compact_main_msa
+  assert stack.disabled and len(stack.fallbacks)==1 and rt.compact_main_msa
   assert inspect.signature(SurgicalMainStack).parameters['native_runner'].default is None
 
 @pytest.mark.parametrize('stage',['msa','row_col','opm_pair'])

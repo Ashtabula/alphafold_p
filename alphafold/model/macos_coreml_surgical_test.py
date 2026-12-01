@@ -115,6 +115,7 @@ def test_surgical_full_shape_guard_and_native_failure_fallback():
   z=np.zeros((4,4,8),np.float32);pm=np.ones((4,4),np.float32)
   assert probe('main',0,small,sm,z,pm)=='full-gpu'
   assert not probe.disabled and rt.original_calls==1
+  probe.compact_shape=(342,238,256)
   m=np.broadcast_to(np.zeros((1,1,256),np.float32),(512,238,256))
   mask=np.zeros((512,238),np.float32);mask[:341]=1
   pair=np.broadcast_to(np.zeros((1,1,128),np.float32),(238,238,128));pm=np.ones((238,238),np.float32)
@@ -173,9 +174,13 @@ def native_transition_contract(stage,half):
     observed=model.predict({k:v for k,v in feed.items() if k in names})['out']
     np.testing.assert_allclose(observed,expected,rtol=.02,atol=.025)
     assert np.linalg.norm(observed.astype(float)-expected)/np.linalg.norm(expected)<.001
-  # The failing tiny fixture is explicitly unsupported, never silently treated as NE.
-  with pytest.raises(ValueError,match='not validated'):
-    build_stage(6,4,(mw,pw),stage,runtime_weights=True,compute_units=ct.ComputeUnit.CPU_AND_NE)
+  # Conversion is now shape-general. Actual placement and numerical validity
+  # are distinct measurements, never inferred from CPU_AND_NE selection.
+  tiny=build_stage(6,4,(mw,pw),stage,runtime_weights=True,compute_units=ct.ComputeUnit.CPU_AND_NE)
+  spec=tiny.get_spec()
+  shapes={v.name:tuple(v.type.multiArrayType.shape) for v in spec.description.input}
+  assert shapes['msa_act']==(6,4,256)
+  assert shapes['pair_act']==(4,4,128)
 
 
 def native_extra_pipeline_contract():

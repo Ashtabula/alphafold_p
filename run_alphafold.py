@@ -858,7 +858,7 @@ def main(argv):
     )
 
 
-if __name__ == '__main__':
+def run_cli():
   flags.mark_flags_as_required([
       'fasta_paths',
       'output_dir',
@@ -866,4 +866,15 @@ if __name__ == '__main__':
       'use_gpu_relax',
   ])
 
-  app.run(main)
+  from alphafold.model.macos_coreml_resources import CoreMLResourceError
+  from alphafold.model.macos_coreml_numerics import CoreMLNumericalRangeError
+  try:
+    app.run(main)
+  except (CoreMLResourceError, CoreMLNumericalRangeError) as exc:
+    import sys
+    print(json.dumps(exc.diagnostic, sort_keys=True), file=sys.stderr, flush=True)
+    raise SystemExit(exc.exit_code)
+
+
+if __name__ == '__main__':
+  run_cli()

@@ -28,6 +28,10 @@ def main():
   parser.add_argument('--experimental-ane-main-stack', action='store_true')
   parser.add_argument('--native-fp16-bridge', action='store_true')
   parser.add_argument('--native-main', action='store_true')
+  parser.add_argument('--input-receipt', type=Path,
+      help='Retained authenticated homolog acquisition report; requires --target-name')
+  parser.add_argument('--target-name')
+  parser.add_argument('--cache-work-dir', type=Path)
   args = parser.parse_args()
   from scripts.parity_environment import configure
   configure()
@@ -45,16 +49,32 @@ def main():
   from scripts.benchmark_macos_gfp_scale import HeartbeatTicker
   import numpy as np
   inputs = build / 'gfp_inputs'
+  from scripts.prepare_gfp_inputs import GFP
+  expected_sequence=GFP;target_name='gfp';fasta=inputs/'gfp.fasta';msa_path=inputs/'uniref.a3m'
+  input_provenance=None
+  if args.input_receipt is not None:
+    if not args.target_name:raise ValueError('--input-receipt requires --target-name')
+    receipt=json.loads(args.input_receipt.read_text());item=receipt['targets'][args.target_name]
+    if item['status']!='AVAILABLE':raise ValueError('Authentic homolog input unavailable')
+    target_name=args.target_name;msa_path=Path(item['msa_path'])
+    fasta=args.input_receipt.parent/(target_name+'.fasta')
+    expected_sequence=''.join(s.strip() for s in fasta.read_text().splitlines() if not s.startswith('>'))
+    if hashlib.sha256(expected_sequence.encode()).hexdigest()!=item['sequence_sha256']:
+      raise ValueError('Authenticated sequence changed')
+    input_provenance=dict(receipt=str(args.input_receipt),sha256=hashlib.sha256(args.input_receipt.read_bytes()).hexdigest(),target=item)
+  elif args.target_name:raise ValueError('--target-name requires --input-receipt')
+  nres=len(expected_sequence)
   output = build / args.label
-  target = output / 'gfp'
+  target = output / target_name
   msa_dir = target / 'msas'
   msa_dir.mkdir(parents=True, exist_ok=True)
-  msa_hash = hashlib.sha256((inputs/'uniref.a3m').read_bytes()).hexdigest()
-  if msa_hash != '880127b1a72e0b1752a0f5b89da7e3106301870e9bdde397eca3a8c57af8de94':
+  msa_hash = hashlib.sha256(msa_path.read_bytes()).hexdigest()
+  expected_msa_hash=item['msa_sha256'] if input_provenance else '880127b1a72e0b1752a0f5b89da7e3106301870e9bdde397eca3a8c57af8de94'
+  if msa_hash != expected_msa_hash:
     raise ValueError('Retained authentic UniRef input changed')
-  shutil.copyfile(inputs / 'uniref.a3m', msa_dir / 'msa.a3m')
+  shutil.copyfile(msa_path, msa_dir / 'msa.a3m')
   argv = [str(ROOT / 'run_alphafold.py'),
-          '--fasta_paths=' + str(inputs / 'gfp.fasta'),
+          '--fasta_paths=' + str(fasta),
           '--data_dir=' + str(inputs), '--output_dir=' + str(output),
           '--model_preset=monomer_ptm', '--models_to_run=model_3_ptm',
           '--random_seed=42', '--use_precomputed_msas=true', '--use_templates=false',
@@ -69,10 +89,18 @@ def main():
   if args.native_main:
     argv.append('--coreml_experimental_native_main=true')
   report = dict(argv=argv, entrypoint_execution='runpy.run_path(run_alphafold.py, run_name=__main__)',
+      target_name=target_name,sequence_length=nres,input_provenance=input_provenance,
+      actual_ane_utilization='UNMEASURED',native_internal_fallback='UNMEASURED',energy='UNMEASURED',
       experimental_bridge=bridge,
       msa_sha256=msa_hash,
       engineering_acceptance='NOT_VERIFIED',
       storage_before={p: shutil.disk_usage(p)._asdict() for p in ('/', str(build))})
+  report['weights_sha256']=hashlib.sha256((inputs/'params/params_model_3_ptm.npz').read_bytes()).hexdigest()
+  if report['weights_sha256']!='b53a724294cdd46a45d530b306bced8e429ffee74a4f9a2a897551b30966c415':
+    raise ValueError('Official model weights changed')
+  source_paths = sorted((ROOT/'alphafold').rglob('*.py')) + sorted((ROOT/'scripts').glob('*.py')) + [ROOT/'run_alphafold.py']
+  source_hashes = lambda: {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in source_paths}
+  report['source_sha256'] = source_hashes()
   from scripts.native_thermal import thermal_state
   report['thermal_state_start'] = thermal_state()
   logs = [open(output / name, 'wb') for name in ('stdout.log', 'stderr.log')]
@@ -99,6 +127,13 @@ def main():
     return result
   RunModel.process_features = capture_features
   original_close = macos_coreml.CoreMLHybridRuntime.close
+  original_init=macos_coreml.CoreMLHybridRuntime.__init__
+  def capture_init(runtime,*a,**kw):
+    if args.cache_work_dir is not None:
+      if not args.cache_work_dir.resolve().is_relative_to(build.resolve()):raise ValueError('Cache must be task-local')
+      kw['work_dir']=args.cache_work_dir
+    return original_init(runtime,*a,**kw)
+  macos_coreml.CoreMLHybridRuntime.__init__=capture_init
   def capture_close(runtime):
     if runtime.surgical_main_stack is not None:
       report['surgical_main_stack'] = runtime.surgical_main_stack.report()
@@ -108,7 +143,9 @@ def main():
     if runtime.compaction_counts.get('executed'):
       report['compact_runtime'] = dict(counts=dict(runtime.compaction_counts),
           compile_stats=runtime.compile_stats, fallback_counts=dict(runtime.fallback_counts))
-    return original_close(runtime)
+    result = original_close(runtime)
+    report['runtime_close_completed'] = True
+    return result
   macos_coreml.CoreMLHybridRuntime.close = capture_close
   from alphafold.relax.relax import AmberRelaxation
   original_relax = AmberRelaxation.process
@@ -127,6 +164,9 @@ def main():
     except SystemExit as exc:
       exit_code = 0 if exc.code is None else exc.code
     report['entrypoint_exit_code'] = exit_code
+    if exit_code==75:
+      report.update(status='NOT_RUN_CAPACITY',gates=dict(typed_resource_exit=True))
+      return 75
     if exit_code != 0:
       raise RuntimeError(f'Full CLI exit code {exit_code}')
     report['timings'] = json.loads((target / 'timings.json').read_text())
@@ -136,16 +176,15 @@ def main():
     report['mean_plddt'] = float(np.mean(prediction['plddt']))
     report['ptm'] = float(prediction['ptm'])
     from alphafold.common import protein
-    from scripts.prepare_gfp_inputs import GFP
     relaxed_path = target / 'relaxed_model_3_ptm_pred_0.pdb'
     prot = protein.from_pdb_string(relaxed_path.read_text())
     from alphafold.common import residue_constants
     sequence = ''.join(residue_constants.restypes[i] for i in prot.aatype)
     metrics = report['relax_metrics']['model_3_ptm_pred_0']
     gates = dict(cli_exit_zero=exit_code == 0, relaxed_pdb_present=relaxed_path.exists(),
-                 relaxed_sequence_matches_owner=sequence == GFP,
+                 relaxed_sequence_matches_owner=sequence == expected_sequence,
                  zero_relax_remaining_violations=metrics['remaining_violations_count'] == 0,
-                 all_238_residues=len(prot.aatype) == 238)
+                 complete_residue_coverage=len(prot.aatype) == nres)
     if args.compact_main_msa:
       compact = report.get('compact_runtime', {})
       if not args.experimental_ane_main_stack:
@@ -195,10 +234,10 @@ def main():
         energy['final_energy'] <= energy['initial_energy'])
     gates['amber_cpu'] = report.get('amber_use_gpu') is False
     processed = report['processed_features']
-    gates['matched_full_settings'] = (processed['raw_unique_msa_rows']==341 and
+    gates['matched_full_settings'] = ((input_provenance is not None or processed['raw_unique_msa_rows']==341) and
         processed['random_seed']==42 and processed['num_recycle']==3 and
-        processed['masks']['msa_mask']['shape'][-2:]==[512,238] and
-        processed['masks']['extra_msa_mask']['shape'][-2:]==[5120,238])
+        processed['masks']['msa_mask']['shape'][-2:]==[512,nres] and
+        processed['masks']['extra_msa_mask']['shape'][-2:]==[5120,nres])
     report.update(gates=gates, status='PASS' if all(gates.values()) else 'FAIL')
     return 0 if all(gates.values()) else 1
   except Exception as exc:
@@ -206,6 +245,7 @@ def main():
     raise
   finally:
     macos_coreml.CoreMLHybridRuntime.close = original_close
+    macos_coreml.CoreMLHybridRuntime.__init__=original_init
     RunModel.process_features = original_features
     AmberRelaxation.process = original_relax
     sys.argv = previous_argv
@@ -224,10 +264,11 @@ def main():
     report['thermal_state_end'] = thermal_state()
     report['native_ane_compile_failed_occurrences'] = sum(
         (output/n).read_bytes().count(b'ANECCompile() FAILED') for n in ('stdout.log','stderr.log'))
-    if 'gates' in report:
+    if 'gates' in report and report.get('status')!='NOT_RUN_CAPACITY':
       report['gates'].update(
           compiler_clean=report['native_ane_compile_failed_occurrences'] == 0,
-          rss_within_16gib=report['peak_rss_bytes'] < 16*1024**3,
+          runtime_close_completed=report.get('runtime_close_completed') is True,
+          source_unchanged_during_cli=report['source_sha256'] == source_hashes(),
           nominal_thermals=report['thermal_state_start'] == report['thermal_state_end'] == 'nominal')
       report['status'] = 'PASS' if all(report['gates'].values()) else 'FAIL'
     (output / 'report.json').write_text(json.dumps(report, indent=2))

@@ -1498,8 +1498,6 @@ class CoreMLHybridRuntime:
     self.enabled_subgraphs = tuple(enabled_subgraphs)
     self.inspect_first_layer_plan = inspect_first_layer_plan
     self.compact_main_msa = bool(compact_main_msa)
-    if experimental_ane_main_stack and not compact_main_msa:
-      raise ValueError('Experimental ANE Main stack requires compact_main_msa')
     if experimental_ane_main_stack and compute_units != 'CPU_AND_GPU':
       raise ValueError('Experimental ANE Main stack requires the GPU base runtime')
     self.experimental_ane_main_stack = bool(experimental_ane_main_stack)
@@ -1553,6 +1551,7 @@ class CoreMLHybridRuntime:
       extra_msa_chunk_seq: int = 512,
       extra_msa_chunk_res: int = 64,
       templates_enabled: bool = False,
+      expected_main_seq: Optional[int] = None,
   ) -> Dict[str, Any]:
     """Compiles Core ML subgraphs for the given Haiku params and sequence length."""
     # Shape alone cannot identify either constant-weight models or the extracted
@@ -1572,6 +1571,9 @@ class CoreMLHybridRuntime:
         tuple(self.enabled_subgraphs), self.compute_precision, self.compute_units,
         self.inspect_first_layer_plan, str(self.work_dir),
         self.experimental_ane_main_stack, self.experimental_native_main, templates_enabled,
+        repr(getattr(self,'main_stack_heads',None)),
+        getattr(self,'main_stack_architecture_unsupported',None),
+        expected_main_seq,
     )
     if self._preparation_key == preparation_key:
       return self.compile_stats
@@ -1583,6 +1585,14 @@ class CoreMLHybridRuntime:
     compiled_count = 0
     failed_subgraphs: List[str] = []
 
+    def reject_allocation_failure(exc, stage):
+      from alphafold.model.macos_coreml_resources import resource_failure
+      failure = resource_failure(exc,
+          shape=(num_seq, num_res, num_extra_seq), stage=stage)
+      if failure is not None:
+        self.last_runtime_error = failure
+        raise failure from exc
+
     # Detect number of stacked Evoformer blocks from Haiku params.
     if num_evoformer_blocks is None:
       probe_key = f"{evoformer_prefix}/pair_transition/input_layer_norm"
@@ -1591,6 +1601,38 @@ class CoreMLHybridRuntime:
         num_evoformer_blocks = int(arr.shape[0]) if arr.ndim == 2 else 1
       else:
         num_evoformer_blocks = 0
+
+    # Admission precedes even base GPU graph construction: on-demand ANE graphs
+    # must not hide an earlier unsafe allocation in prepare(). No residue cutoff.
+    admission=None
+    if self.experimental_ane_main_stack and not templates_enabled and num_evoformer_blocks:
+      from alphafold.model.macos_coreml_shapes import allocation_estimate, admit
+      probe=f'{evoformer_prefix}/msa_row_attention_with_pair_bias/attention'
+      if probe in params:
+        lp=_slice_layer_params(params,evoformer_prefix,0)
+        row=lp[probe]['query_w']
+        col=lp[f'{evoformer_prefix}/msa_column_attention/attention']['query_w']
+        ts=lp[f'{evoformer_prefix}/triangle_attention_starting_node/attention']['query_w']
+        te=lp[f'{evoformer_prefix}/triangle_attention_ending_node/attention']['query_w']
+        cz=lp[f'{evoformer_prefix}/pair_transition/input_layer_norm']['scale'].shape[-1]
+        outer=lp[f'{evoformer_prefix}/outer_product_mean']['output_w'].shape[0]
+        heads=dict(row=int(row.shape[1]),col=int(col.shape[1]),
+                   tri_start=int(ts.shape[1]),tri_end=int(te.shape[1]))
+        self.main_stack_heads=heads
+        size=sum(np.asarray(v).nbytes for module in params.values() for v in module.values())
+        depth=num_seq if expected_main_seq is None else int(expected_main_seq)
+        if not 1<=depth<=num_seq:
+          raise ValueError('Invalid expected Main MSA depth')
+        admission=admit(allocation_estimate((depth,num_res,row.shape[0],cz,num_evoformer_blocks),
+            heads=heads,outer_channels=outer,weight_bytes=size,
+            itemsize=2 if self.experimental_native_main else 4,
+            backings=getattr(self,'main_stack_backings',True)))
+        if not admission['admitted'] and not getattr(self,'main_stack_architecture_unsupported',None):
+          from alphafold.model.macos_coreml_resources import CoreMLResourceError
+          raise CoreMLResourceError(dict(stage='main_stack_prepare',
+              shape=[depth,num_res,int(row.shape[0]),int(cz),num_evoformer_blocks],
+              configured_main_depth=num_seq,required_bytes=admission['required_bytes'],
+              available_bytes=admission['available_bytes'],admission=admission))
 
     # 1. Shared runtime-parameterized fused Evoformer Pair Stack + MSA/OPM Stack.
     want_fused_evo = "evoformer_block_fused" in self.enabled_subgraphs
@@ -1641,6 +1683,7 @@ class CoreMLHybridRuntime:
               lp = _slice_layer_params(params, extra_msa_prefix, layer_idx)
               self._pair_weights[(extra_msa_prefix, layer_idx)] = extract_pair_stack_weights(lp, extra_msa_prefix)
       except Exception as exc:
+        reject_allocation_failure(exc, 'pair_graph_preparation')
         self._fused_pair_model = None
         self._fused_pair_shape = None
         self._pair_weights.clear()
@@ -1685,6 +1728,7 @@ class CoreMLHybridRuntime:
           lp = _slice_layer_params(params, evoformer_prefix, layer_idx)
           self._msa_opm_weights[(evoformer_prefix, layer_idx)] = extract_msa_opm_weights(lp, evoformer_prefix)
       except Exception as exc:
+        reject_allocation_failure(exc, 'msa_graph_preparation')
         self._fused_msa_opm_model = None
         self._fused_msa_shape = None
         self._msa_opm_weights.clear()
@@ -1777,6 +1821,7 @@ class CoreMLHybridRuntime:
           lp = _slice_layer_params(params, extra_msa_prefix, layer_idx)
           self._extra_msa_weights[(extra_msa_prefix, layer_idx)] = extract_extra_msa_weights(lp, extra_msa_prefix)
       except Exception as exc:
+        reject_allocation_failure(exc, 'extra_graph_preparation')
         self._fused_extra_row_model = None
         self._fused_extra_col_model = None
         self._fused_extra_trans_opm_model = None
@@ -1813,6 +1858,7 @@ class CoreMLHybridRuntime:
                   mlm, self.work_dir, f"hybrid_pair_transition_n{num_res}", self.compute_units
               )
           except Exception as exc:
+            reject_allocation_failure(exc, mod_path)
             failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
 
         for tri_name, eq in (
@@ -1837,6 +1883,7 @@ class CoreMLHybridRuntime:
                     mlm, self.work_dir, f"hybrid_{tri_name}_n{num_res}", self.compute_units
                 )
             except Exception as exc:
+              reject_allocation_failure(exc, mod_path)
               failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
 
         if "msa_row_attention_with_pair_bias" in self.enabled_subgraphs and num_seq > 0:
@@ -1858,6 +1905,7 @@ class CoreMLHybridRuntime:
                   mlm, self.work_dir, f"hybrid_msa_row_attn_n{num_res}_s{num_seq}", self.compute_units
               )
           except Exception as exc:
+            reject_allocation_failure(exc, mod_path)
             failed_subgraphs.append(f"{mod_path}[{layer_idx}]: {exc!r}")
 
     # StructureModule FoldIteration Transition MLP (weights shared across all 8 iterations!).
@@ -1879,6 +1927,7 @@ class CoreMLHybridRuntime:
                 mlm, self.work_dir, f"hybrid_structure_transition_n{num_res}", self.compute_units
             )
         except Exception as exc:
+          reject_allocation_failure(exc, 'structure_transition')
           failed_subgraphs.append(f"{structure_prefix}/transition: {exc!r}")
 
     self._compiled_shapes = (num_res, num_seq, num_extra_seq)
@@ -1900,15 +1949,18 @@ class CoreMLHybridRuntime:
         "failed_subgraphs": failed_subgraphs,
     }
     if self.experimental_ane_main_stack:
-      if (num_res, num_seq, num_evoformer_blocks) != (238, 512, 48) or templates_enabled:
+      self.compile_stats['main_stack_prepare_admission']=admission
+      if admission is not None and not admission['admitted']:
+        self.compile_stats['main_stack_prepare_note']='full_depth_estimate_exceeds_live_budget; actual_K_checked_at_callback'
+      if templates_enabled or getattr(self,'main_stack_architecture_unsupported',None):
         self.compact_main_msa = False
-        self.compile_stats['experimental_main_stack_unavailable'] = 'unsupported_shape_or_templates'
+        self.compile_stats['experimental_main_stack_unavailable'] = 'unsupported_templates_or_architecture'
       else:
         try:
           from alphafold.model.macos_coreml_stack_builder import build_stack
           self.surgical_main_stack = build_stack(self, layers=num_evoformer_blocks)
-          self.compact_main_msa = True
         except Exception as exc:
+          reject_allocation_failure(exc, 'main_stack_preparation')
           self.surgical_main_stack = None
           self.compact_main_msa = False
           self.fallback_counts['experimental_main_stack_prepare'] = self.fallback_counts.get(
@@ -2024,6 +2076,11 @@ class CoreMLHybridRuntime:
             msa_act, msa_mask = msa_act[kept], msa_mask[kept]
             inverse = candidate_inverse
           except Exception as exc:
+            from alphafold.model.macos_coreml_resources import resource_failure
+            failure=resource_failure(exc,shape=(*msa_act.shape,pair_act.shape[-1]),stage='gpu_compact_preparation')
+            if failure is not None:
+              self.last_runtime_error=failure
+              raise failure from exc
             self._compact_msa_failed.add(rows)
             self.fallback_counts['compact_main_msa_compile'] = self.fallback_counts.get(
                 'compact_main_msa_compile', 0) + 1
@@ -2041,6 +2098,11 @@ class CoreMLHybridRuntime:
     try:
       out_msa = msa_model.predict(feed_msa)
     except Exception as exc:
+      from alphafold.model.macos_coreml_resources import resource_failure
+      failure=resource_failure(exc,shape=(*msa_act.shape,pair_act.shape[-1]),stage='gpu_msa_inference')
+      if failure is not None:
+        self.last_runtime_error=failure
+        raise failure from exc
       if inverse is None:
         raise
       self._compact_msa_failed.add(len(msa_act))
@@ -2264,6 +2326,8 @@ class CoreMLHybridRuntime:
 
   def close(self) -> None:
     """Releases compiled Core ML model references to free unified memory."""
+    if self.surgical_main_stack is not None:
+      self.surgical_main_stack.close()
     self.surgical_main_stack = None
     self._models.clear()
     self._compact_msa_models.clear()

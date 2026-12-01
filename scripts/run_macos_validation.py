@@ -13,7 +13,7 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / '.loop' / 'runtime'
+RUNTIME = Path(os.environ.get('LOOP_BUILD_ROOT', ROOT / '.loop/runtime/build')) / 'test-evidence'
 
 
 def write_json(path, value):
@@ -103,6 +103,8 @@ def main():
   before = storage()
   source_paths = sorted((ROOT / 'alphafold').rglob('*.py')) + sorted((ROOT / 'scripts').glob('*.py')) + [
       ROOT / 'run_alphafold.py', ROOT / 'run_alphafold_test.py', ROOT / 'conftest.py']
+  chemical=ROOT/'alphafold/common/stereo_chemical_props.txt'
+  if chemical.is_file():source_paths.append(chemical)
   source_hashes = lambda: {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in source_paths}
   source_before = source_hashes()

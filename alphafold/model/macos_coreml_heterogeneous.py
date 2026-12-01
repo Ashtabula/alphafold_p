@@ -13,9 +13,36 @@ from alphafold.model import macos_coreml as cm, macos_coreml_pair as cp
 from alphafold.model import macos_coreml_resident as r
 
 
-def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=False):
+def _triangle_center_norm(left, right, scale, offset, tag):
+  """Keep the contraction and its normalization together in FP32.
+
+  A representable normalized update can have an unrepresentable FP16 raw
+  contraction (and its variance squares can overflow even earlier). Do not
+  round that intermediate to half before normalizing it. Only this island
+  is excluded from the FP16 transform; projections and attention stay half.
+  """
+  prefix = 'stable_triangle_' + tag
+  product = mb.transpose(x=mb.matmul(x=left, y=right, name=prefix+'_product'),
+                         perm=[1, 2, 0], name=prefix+'_layout')
+  mean = mb.reduce_mean(x=product, axes=[-1], keep_dims=True, name=prefix+'_mean')
+  diff = mb.sub(x=product, y=mean, name=prefix+'_diff')
+  square = mb.mul(x=diff, y=diff, name=prefix+'_square')
+  var = mb.reduce_mean(x=square, axes=[-1], keep_dims=True, name=prefix+'_variance')
+  inv = mb.rsqrt(x=mb.add(x=var, y=np.float32(cm.LAYER_NORM_EPS),
+                        name=prefix+'_epsilon'), name=prefix+'_rsqrt')
+  normalized = mb.mul(x=diff, y=inv, name=prefix+'_normalized')
+  return mb.add(x=mb.mul(x=normalized, y=scale, name=prefix+'_scale'),
+                y=offset, name=prefix+'_offset')
+
+
+def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=False, head_counts=None):
   mw, pw = weights
   S, N, C = m.shape
+  heads = dict(row=mw['mr_fb_w'].shape[-1] if 'mr_fb_w' in mw else 8,
+               col=mw['mr_fb_w'].shape[-1] if 'mr_fb_w' in mw else 8,
+               tri_start=pw['tas_fb_w'].shape[-1] if 'tas_fb_w' in pw else 4,
+               tri_end=pw['tae_fb_w'].shape[-1] if 'tae_fb_w' in pw else 4)
+  heads.update(head_counts or {})
   def ln(a, w, tag):
     return cm._mil_layer_norm_last(a, w[tag+'_s'], w[tag+'_b'])
   def linear(a, w, tag, bias=True):
@@ -34,7 +61,7 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
   if stage=='row':
     a=ln(m,mw,'mr_qn');p=ln(z,mw,'mr_fn')
     bias=mb.expand_dims(x=mb.transpose(x=linear(p,mw,'mr_fb',False),perm=[2,0,1]),axes=[0])
-    return mb.add(x=m,y=att(a,mask,mw,'mr',8,bias))
+    return mb.add(x=m,y=att(a,mask,mw,'mr',heads['row'],bias))
   if stage=='col':
     a=ln(mb.transpose(x=m,perm=[1,0,2]),mw,'mc_qn')
     if extra:
@@ -42,15 +69,15 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
       denom=mb.maximum(x=mb.reduce_sum(x=maskt,axes=[1],keep_dims=False),y=np.float32(1e-5))
       avg=mb.real_div(x=mb.reduce_sum(x=mb.mul(x=a,y=maskt),axes=[1],keep_dims=False),y=denom)
       dim=mw['mc_k_w'].shape[-1]
-      q=mb.reshape(x=linear(avg,mw,'mc_q',False),shape=[N,8,dim])
+      q=mb.reshape(x=linear(avg,mw,'mc_q',False),shape=[N,heads['col'],dim])
       k=linear(a,mw,'mc_k',False);v=linear(a,mw,'mc_v',False)
       logits=mb.matmul(x=q,y=k,transpose_y=True)
       valid=mb.not_equal(x=mb.transpose(x=maskt,perm=[0,2,1]),y=np.float32(0))
       prob=mb.softmax(x=mb.select(cond=valid,a=logits,b=np.float32(cm.SOFTMAX_MASK_VALUE)),axis=-1)
-      context=mb.reshape(x=mb.matmul(x=prob,y=v),shape=[N,1,8*dim])
+      context=mb.reshape(x=mb.matmul(x=prob,y=v),shape=[N,1,heads['col']*dim])
       update=linear(mb.mul(x=context,y=mb.sigmoid(x=linear(a,mw,'mc_g'))),mw,'mc_o')
       return mb.add(x=m,y=mb.transpose(x=update,perm=[1,0,2]))
-    update=att(a,mb.transpose(x=mask,perm=[1,0]),mw,'mc',8)
+    update=att(a,mb.transpose(x=mask,perm=[1,0]),mw,'mc',heads['col'])
     return mb.add(x=m,y=mb.transpose(x=update,perm=[1,0,2]))
   if stage=='msa':
     a=mb.relu(x=linear(ln(m,mw,'mt_ln'),mw,'mt_t1'))
@@ -73,8 +100,8 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
       l=mb.mul(x=mb.mul(x=linear(a,pw,tag+'_lp'),y=mask3),y=mb.sigmoid(x=linear(a,pw,tag+'_lg')))
       rr=mb.mul(x=mb.mul(x=linear(a,pw,tag+'_rp'),y=mask3),y=mb.sigmoid(x=linear(a,pw,tag+'_rg')))
       l,rr=(mb.transpose(x=l,perm=[2,0,1]),mb.transpose(x=rr,perm=[2,1,0])) if tag=='tmo' else (mb.transpose(x=rr,perm=[2,1,0]),mb.transpose(x=l,perm=[2,0,1]))
-      product=mb.transpose(x=mb.matmul(x=l,y=rr),perm=[1,2,0])
-      update=linear(ln(product,pw,tag+'_cln'),pw,tag+'_op')
+      center=_triangle_center_norm(l,rr,pw[tag+'_cln_s'],pw[tag+'_cln_b'],tag)
+      update=linear(center,pw,tag+'_op')
       z=mb.add(x=z,y=mb.mul(x=update,y=mb.sigmoid(x=linear(a,pw,tag+'_gb'))))
     return z
   if stage=='tri_attn':
@@ -83,7 +110,7 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
       pm=mb.transpose(x=pmask,perm=[1,0]) if tag=='tae' else pmask
       a=ln(pa,pw,tag+'_qn')
       bias=mb.expand_dims(x=mb.transpose(x=linear(a,pw,tag+'_fb',False),perm=[2,0,1]),axes=[0])
-      update=att(a,pm,pw,tag,4,bias)
+      update=att(a,pm,pw,tag,heads['tri_end' if tag=='tae' else 'tri_start'],bias)
       if tag=='tae':update=mb.transpose(x=update,perm=[1,0,2])
       z=mb.add(x=z,y=update)
     return z
@@ -96,17 +123,12 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
                 runtime_weights=False,extra=False,precision=ct.precision.FLOAT16,
                 io_dtype=np.float32, weight_dtype=np.float32, pair_io_dtype=None,
                 compute_units=ct.ComputeUnit.CPU_AND_GPU, strip_unused_inputs=False,
-                msa_lowering='manual'):
+                msa_lowering='manual', head_counts=None):
   if io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported I/O dtype')
   pair_io_dtype=io_dtype if pair_io_dtype is None else pair_io_dtype
   if pair_io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported Pair I/O dtype')
   mw,pw=weights;C=mw['mr_qn_s'].shape[-1];Z=mw['mr_fn_s'].shape[-1]
-  if compute_units==ct.ComputeUnit.CPU_AND_NE and stage in ('msa','pt'):
-    # NE transition experiments are admitted only at measured GFP shapes.
-    # Small synthetic shapes exhibited mixed placement / normalization drift.
-    valid=(num_res==238 and ((stage=='msa' and (num_seq,C)==((512,64) if extra else (342,256)))
-                            or (stage=='pt' and Z==128)))
-    if not valid:raise ValueError('NE transition shape is not validated; use GPU fallback')
+  if min(num_seq,num_res,C,Z)<1:raise ValueError('Nonpositive graph shape')
   inputs=OrderedDict(msa_act=mb.placeholder(shape=(num_seq,num_res,C)),
       msa_mask=mb.placeholder(shape=(num_seq,num_res)),
       pair_act=mb.placeholder(shape=(num_res,num_res,Z)),
@@ -160,18 +182,18 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
         out=[mb.add(x=m,y=cm._mil_linear_param(a,mw['mt_t2_w'],mw['mt_t2_b']))]
       elif stage in ('opm_pair','opm_tri'):
         for sub in ('opm','tri_mul','tri_attn')+ (('pt',) if stage=='opm_pair' else ()):
-          z=emit_hwc(m,mask,z,pmask,(mw,pw),sub)
+          z=emit_hwc(m,mask,z,pmask,(mw,pw),sub,head_counts=head_counts)
         out=[z]
       elif stage=='opm_partial':out=[emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=True)]
       elif stage=='row_col':
-        m=emit_hwc(m,mask,z,pmask,(mw,pw),'row')
-        out=[emit_hwc(m,mask,z,pmask,(mw,pw),'col')]
+        m=emit_hwc(m,mask,z,pmask,(mw,pw),'row',head_counts=head_counts)
+        out=[emit_hwc(m,mask,z,pmask,(mw,pw),'col',head_counts=head_counts)]
       elif stage in ('msa_opm','msa_partial_opm','msa_opm_tri_mul'):
         m=emit_hwc(m,mask,z,pmask,(mw,pw),'msa')
         z=emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=stage=='msa_partial_opm')
         if stage=='msa_opm_tri_mul':z=emit_hwc(m,mask,z,pmask,(mw,pw),'tri_mul')
         out=[m,z]
-      else:out=[emit_hwc(m,mask,z,pmask,(mw,pw),stage,extra=extra)]
+      else:out=[emit_hwc(m,mask,z,pmask,(mw,pw),stage,extra=extra,head_counts=head_counts)]
     else:
       norm='legacy' if precision==ct.precision.FLOAT32 and compute_units==ct.ComputeUnit.CPU_ONLY else 'native'
       pack=lambda a:mb.expand_dims(x=mb.transpose(x=a,perm=[2,0,1]),axes=[0])
@@ -189,6 +211,9 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
     output_dtypes=[io_dtype,pair_io_dtype] if len(out)==2 else [io_dtype if stage in ('row','col','row_col','msa') else pair_io_dtype]
     f.set_outputs([mb.identity(x=mb.cast(x=a,dtype='fp16') if dtype==np.float16 else a,name=name) for a,name,dtype in zip(out,names,output_dtypes)])
   program.add_function('main',f)
+  if precision == ct.precision.FLOAT16:
+    precision = ct.transform.FP16ComputePrecision(
+        op_selector=lambda op: not op.name.startswith('stable_triangle_'))
   return ct.convert(program,convert_to='mlprogram',minimum_deployment_target=ct.target.macOS15,
       inputs=[ct.TensorType(name=k,dtype=io_dtype if k=='msa_act' else pair_io_dtype if k=='pair_act' else np.float32 if k in ('msa_mask','pair_mask') else weight_dtype)
               for k in inputs],outputs=[ct.TensorType(name=n,dtype=dtype) for n,dtype in zip(names,output_dtypes)],

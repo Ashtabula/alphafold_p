@@ -21,24 +21,33 @@ def test_runmodel_default_and_required_flags(tmp_path):
   assert not runner._coreml_runtime.experimental_ane_main_stack
   assert not runner._coreml_runtime.experimental_native_main
   assert runner._coreml_runtime.surgical_main_stack is None
-  for use, compact in [(False, False), (False, True), (True, False)]:
+  for use, compact in [(False, False), (False, True)]:
     with pytest.raises(ValueError, match='requires'):
       model.RunModel(cfg, use_coreml=use, coreml_compact_main_msa=compact,
                      coreml_experimental_ane_main_stack=True)
   runner = model.RunModel(cfg, use_coreml=True, coreml_compact_main_msa=True,
       coreml_experimental_ane_main_stack=True, coreml_work_dir=str(tmp_path))
   assert runner._coreml_runtime.experimental_ane_main_stack
+  runner=model.RunModel(cfg,use_coreml=True,coreml_compact_main_msa=False,
+      coreml_experimental_ane_main_stack=True,coreml_work_dir=str(tmp_path))
+  assert not runner._coreml_runtime.compact_main_msa
 
 
 @pytest.mark.parametrize('half', [False, True])
 def test_three_dynamic_models_built_from_runtime_weights(tmp_path, monkeypatch, half):
   import coremltools as ct
   from alphafold.model import macos_coreml_heterogeneous as h
+  from alphafold.model import macos_coreml_shapes as shapes
+  original_admit=shapes.admit
+  monkeypatch.setattr(shapes,'admit',lambda estimate:original_admit(
+      estimate,memory=dict(total=16*1024**3,available=8*1024**3)))
   monkeypatch.setattr(builder, 'native_fp16_available', lambda ct: half)
   runtime = SimpleNamespace(work_dir=tmp_path, compile_stats={},
       compute_precision=ct.precision.FLOAT16,
-      _msa_opm_weights={('main', i): {'mt_w': np.ones((1,))} for i in range(48)},
-      _pair_weights={('main', i): {} for i in range(48)},
+      _msa_opm_weights={('main', i): {'mt_w': np.ones((1,)),
+          'mr_qn_s':np.ones((1,1,16)), 'mr_fn_s':np.ones((1,1,8)),
+          'mr_fb_w':np.ones((8,8)), 'op_lp_w':np.ones((16,4))} for i in range(2)},
+      _pair_weights={('main', i): {'tas_fb_w':np.ones((8,4)), 'tae_fb_w':np.ones((8,4))} for i in range(2)},
       run_evoformer_block_fused=lambda *a: None)
   calls = []
   class Graph:
@@ -49,23 +58,40 @@ def test_three_dynamic_models_built_from_runtime_weights(tmp_path, monkeypatch, 
     calls.append((stage, n, r, weights, kw))
     return Graph()
   monkeypatch.setattr(h, 'build_stage', build)
-  monkeypatch.setattr(ct.models.utils, 'compile_model', lambda path, destination_path: destination_path)
+  def compile_model(path,destination_path):
+    directory=Path(destination_path);directory.mkdir();(directory/'model.bin').write_bytes(b'test compiled model')
+    return destination_path
+  monkeypatch.setattr(ct.models.utils, 'compile_model', compile_model)
   monkeypatch.setattr(ct.models, 'CompiledMLModel', lambda path, compute_units: (path, compute_units))
   from coremltools.models.compute_plan import MLComputePlan
   monkeypatch.setattr(MLComputePlan, 'load_from_path', lambda *a, **kw: SimpleNamespace(
       model_structure=SimpleNamespace(program=SimpleNamespace(functions={'main': SimpleNamespace(
           block=SimpleNamespace(operations=[]))}))))
-  stack = builder.build_stack(runtime)
+  cache = builder.build_stack(runtime)
+  shape=(5,17,16,8,2)
+  stack=cache.resolver(shape,cache.identity(shape))
   graphs = [c for c in calls if c[0] != 'save']
   assert [c[0] for c in graphs] == ['row_col', 'msa', 'opm_pair']
   for stage, n, r, weights, kw in graphs:
-    assert (n, r) == (342, 238)
+    assert (n, r) == (5,17)
     assert weights[0] is runtime._msa_opm_weights[('main', 0)]
     assert kw['runtime_weights']
     assert kw['io_dtype'] == kw['weight_dtype'] == (np.float16 if half else np.float32)
     assert kw['compute_units'] == (ct.ComputeUnit.CPU_AND_NE if stage == 'msa' else ct.ComputeUnit.CPU_AND_GPU)
-  assert len(stack.weights) == 48
+  assert len(stack.weights) == 2
   assert all(Path(c[1]).is_relative_to(tmp_path) for c in calls if c[0] == 'save')
+  calls.clear()
+  reused=cache.resolver(shape,cache.identity(shape))
+  assert not calls and reused.preparation['cache_reused']
+  # Corrupt output must never be silently reused as a valid compiled graph.
+  record=reused.preparation['models'][0]
+  next(Path(record['compiled_path']).iterdir()).write_bytes(b'corrupt')
+  with pytest.raises(ValueError,match='content mismatch'):
+    cache.resolver(shape,cache.identity(shape))
+  runtime.main_stack_disk_entries=1
+  changed=(6,19,16,8,2)
+  with pytest.raises(RuntimeError,match='SPECIALIZATION_CACHE_CAPACITY'):
+    cache.resolver(changed,cache.identity(changed))
 
 
 def test_bridge_missing_and_mismatched_hash(tmp_path, monkeypatch):
@@ -80,7 +106,7 @@ def test_bridge_missing_and_mismatched_hash(tmp_path, monkeypatch):
   assert not builder.native_fp16_available(ct)
 
 
-@pytest.mark.parametrize('templates,shape,error', [(True,238,False),(False,239,False),(False,238,True)])
+@pytest.mark.parametrize('templates,shape,error', [(True,238,False),(False,239,True),(False,238,True)])
 def test_runtime_template_shape_and_build_error_fallback(tmp_path, monkeypatch, templates, shape, error):
   rt = cm.CoreMLHybridRuntime(enabled_subgraphs=(), compact_main_msa=True,
       experimental_ane_main_stack=True, work_dir=tmp_path)
@@ -100,6 +126,44 @@ def test_cli_flags_default_off():
   assert run_alphafold.FLAGS['coreml_experimental_ane_main_stack'].default is False
   assert run_alphafold.FLAGS['coreml_experimental_fp16_bridge'].default is False
   assert run_alphafold.FLAGS['coreml_experimental_native_main'].default is False
+
+
+def test_architecture_boundary_does_not_become_a_shape_whitelist(tmp_path):
+  cfg=config.model_config('model_3_ptm')
+  cfg.model.global_config.multimer_mode=True
+  with pytest.raises(ValueError,match='monomer architecture'):
+    model.RunModel(cfg,use_coreml=True,coreml_experimental_ane_main_stack=True)
+  # Ordinary multimer path remains available; it never claims experimental ANE.
+  ordinary=model.RunModel(cfg,use_coreml=True)
+  assert ordinary._coreml_runtime is None
+  rt=cm.CoreMLHybridRuntime(enabled_subgraphs=(),experimental_ane_main_stack=True,work_dir=tmp_path)
+  rt.main_stack_architecture_unsupported='outer_product_mean.first'
+  result=rt.prepare({},num_res=17,num_seq=7,num_evoformer_blocks=2)
+  assert result['experimental_main_stack_unavailable']=='unsupported_templates_or_architecture'
+  assert rt.surgical_main_stack is None
+
+
+@pytest.mark.parametrize('experimental',[False,True])
+def test_main_estimate_rejects_ane_before_compile_preserves_ordinary_gpu(tmp_path,monkeypatch,experimental):
+  from alphafold.model import macos_coreml_shapes as shapes
+  prefix='alphafold/alphafold_iteration/evoformer/evoformer_iteration'
+  arrays={}
+  for module in ('msa_row_attention_with_pair_bias','msa_column_attention',
+                 'triangle_attention_starting_node','triangle_attention_ending_node'):
+    arrays[prefix+'/'+module+'/attention']={'query_w':np.ones((1,16,8,2),np.float32)}
+  arrays[prefix+'/pair_transition/input_layer_norm']={'scale':np.ones((1,8),np.float32)}
+  arrays[prefix+'/outer_product_mean']={'output_w':np.ones((1,4,4,8),np.float32)}
+  monkeypatch.setattr(shapes,'admit',lambda estimate:dict(estimate,admitted=False,
+      required_bytes=estimate['estimated_bytes'],available_bytes=1))
+  rt=cm.CoreMLHybridRuntime(enabled_subgraphs=(),experimental_ane_main_stack=experimental,work_dir=tmp_path)
+  with mock.patch.object(builder,'build_stack') as build:
+    if experimental:
+      from alphafold.model.macos_coreml_resources import CoreMLResourceError
+      with pytest.raises(CoreMLResourceError):
+        rt.prepare(arrays,num_res=17,num_seq=7,num_evoformer_blocks=1)
+    else:
+      rt.prepare(arrays,num_res=17,num_seq=7,num_evoformer_blocks=1)
+    build.assert_not_called()
 
 
 @pytest.mark.parametrize('enabled', [False, True])

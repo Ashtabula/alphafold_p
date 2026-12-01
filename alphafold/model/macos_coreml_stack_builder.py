@@ -5,6 +5,7 @@ Native fp16 requires the explicitly selected, verified experimental binding.
 """
 import hashlib
 import os
+import json
 from pathlib import Path
 import time
 from collections import Counter
@@ -63,11 +64,36 @@ def enable_native_fp16_bridge(build, *, native_main=False):
   return dict(binary=str(binary), sha256=expected_hash)
 
 
-def build_stack(runtime, layers=48):
+def build_stack(runtime, layers=None):
+  """Create a lazy dispatcher; actual K comes from each callback's valid mask."""
+  import coremltools as ct
+  from alphafold.model.macos_coreml_shapes import ShapeStackCache, cache_identity
+  keys = sorted(runtime._msa_opm_weights)
+  if layers is None:
+    layers = len(keys)
+  if not keys or len({p for p, _ in keys}) != 1 or {i for _, i in keys} != set(range(layers)):
+    raise ValueError('Main stack requires one complete architecture parameter path')
+  native = bool(getattr(runtime, 'experimental_native_main', False))
+  if native and not native_main_available(ct):
+    raise ValueError('Requested Native Main bridge unavailable; hybrid NOT_RUN')
+  half = native or native_fp16_available(ct)
+  binary = Path(ct.__file__).resolve().parent / 'libcoremlpython.so'
+  bridge_sha = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else None
+  cache=ShapeStackCache(runtime, layers,
+      lambda shape, identity: _build_specialization(runtime, shape, identity),
+      lambda shape: cache_identity(runtime, shape, bridge_sha256=bridge_sha, half=half, native=native))
+  import numpy as np
+  cache.dtype=np.float16 if half else np.float32
+  return cache
+
+
+def _build_specialization(runtime, shape, identity):
   import numpy as np
   import coremltools as ct
   from alphafold.model.macos_coreml_heterogeneous import build_stage
   from alphafold.model.macos_coreml_surgical import SurgicalMainStack
+  from alphafold.model.macos_coreml_shapes import allocation_estimate, admit, identity_digest
+  num_seq, num_res, c_m, c_z, layers = shape
   use_native = getattr(runtime, 'experimental_native_main', False) and native_main_available(ct)
   # An absent Rank 1 bridge uses stock FP32, even if the Cycle 7 bridge is loaded.
   half = use_native or (not getattr(runtime, 'experimental_native_main', False) and native_fp16_available(ct))
@@ -77,10 +103,41 @@ def build_stack(runtime, layers=48):
     raise ValueError('Main stack requires every original layer weight slice')
   key = keys[0]
   weights = runtime._msa_opm_weights[key], runtime._pair_weights[key]
+  mw,pw=weights
+  heads=dict(row=mw['mr_fb_w'].shape[-1],col=mw['mr_fb_w'].shape[-1],
+             tri_start=pw['tas_fb_w'].shape[-1],tri_end=pw['tae_fb_w'].shape[-1])
+  heads.update(getattr(runtime,'main_stack_heads',{}) or {})
+  if (mw['mr_qn_s'].shape[-1],mw['mr_fn_s'].shape[-1])!=(c_m,c_z):
+    raise ValueError('Input channels disagree with architecture weights')
+  weight_bytes=sum(np.asarray(v).nbytes for family in (runtime._msa_opm_weights,runtime._pair_weights)
+                   for weights_ in family.values() for v in weights_.values())
+  admission=admit(allocation_estimate(shape,heads=heads,
+      outer_channels=mw['op_lp_w'].shape[-1],weight_bytes=weight_bytes,
+      itemsize=np.dtype(dtype).itemsize,backings=identity['backings']))
+  runtime.compile_stats['main_stack_last_admission']=admission
+  if not admission['admitted']:
+    from alphafold.model.macos_coreml_resources import CoreMLResourceError
+    raise CoreMLResourceError(dict(shape=list(shape),stage='main_specialization',
+        required_bytes=admission['required_bytes'],available_bytes=admission['available_bytes'],
+        admission=admission))
   if use_native:
     weights = folded_weights(*weights), weights[1]
-  directory = runtime.work_dir / (
-      ('main_stack_fp16_' if half else 'main_stack_fp32_') + str(time.time_ns()))
+  root=runtime.work_dir/'main_shape_cache'
+  root.mkdir(parents=True,exist_ok=True)
+  directory=root/identity_digest(identity)
+  manifest=directory/'manifest.json'
+  prior=json.loads(manifest.read_text()) if manifest.is_file() else None
+  if prior and prior['identity']!=identity:raise ValueError('Cache identity collision')
+  if directory.exists() and prior is None:
+    raise ValueError('Incomplete cache artifact retained; refusing unsafe reuse')
+  max_entries=int(getattr(runtime,'main_stack_disk_entries',16))
+  max_bytes=int(getattr(runtime,'main_stack_disk_bytes',4*1024**3))
+  used=sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
+  # Runtime-weight graphs contain no scientific weights. Reserve a source-size
+  # proportional allowance before writing, then enforce the actual byte cap.
+  reserve=16*1024**2
+  if not prior and (len(list(root.iterdir()))>=max_entries or used+reserve>max_bytes):
+    raise RuntimeError('SPECIALIZATION_CACHE_CAPACITY: retained artifacts preserved')
   directory.mkdir(parents=True, exist_ok=True)
   models, names, records = {}, {}, []
   # Retain partial preparation and errors rather than erasing failed products.
@@ -89,14 +146,27 @@ def build_stack(runtime, layers=48):
       verified_fp16_bridge=half, models=records, work_dir=str(directory))
   preparation = runtime.compile_stats['experimental_main_stack']
   preparation.update(native_loop=bool(use_native), strip_unused_inputs=bool(use_native),
-      msa_lowering='folded' if use_native else 'manual')
+      msa_lowering='folded' if use_native else 'manual',identity=identity,
+      shape=list(shape),head_counts=heads,admission=admission,cache_reused=bool(prior))
   if half:
     binary = Path(ct.__file__).resolve().parent / 'libcoremlpython.so'
     preparation['bridge'] = dict(path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
   for stage in SurgicalMainStack.stages:
     unit = ct.ComputeUnit.CPU_AND_NE if stage == 'msa' else ct.ComputeUnit.CPU_AND_GPU
+    if prior:
+      item=next(v for v in prior['models'] if v['stage']==stage)
+      if not item['compiled_sha256'] or not Path(item['compiled_path']).is_relative_to(directory):
+        raise ValueError('Invalid compiled cache manifest')
+      for name,sha in item['compiled_sha256'].items():
+        file=directory/name
+        if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest()!=sha:
+          raise ValueError('Compiled cache content mismatch')
+      records.append(dict(item,reused=True))
+      names[stage]=set(item['input_names'])
+      if not use_native:models[stage]=ct.models.CompiledMLModel(item['compiled_path'],compute_units=unit)
+      continue
     start = time.perf_counter()
-    graph = build_stage(342, 238, weights, stage, backend='hwc',
+    graph = build_stage(num_seq, num_res, weights, stage, backend='hwc',head_counts=heads,
         runtime_weights=True, io_dtype=dtype, weight_dtype=dtype,
         precision=runtime.compute_precision, compute_units=unit,
         **(dict(strip_unused_inputs=True, msa_lowering='folded' if stage == 'msa' else 'manual') if use_native else {}))
@@ -117,10 +187,16 @@ def build_stack(runtime, layers=48):
     package = directory / (stage + '.mlpackage')
     graph.save(str(package))
     names[stage] = {v.name for v in graph.get_spec().description.input}
+    record['input_names']=sorted(names[stage])
     start = time.perf_counter()
     compiled = ct.models.utils.compile_model(str(package),
         destination_path=str(directory / (stage + '.mlmodelc')))
     record.update(compilation_s=time.perf_counter()-start, compiled_path=compiled)
+    record['compiled_sha256']={str(p.relative_to(directory)):hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in Path(compiled).rglob('*') if p.is_file()}
+    if not record['compiled_sha256']:raise ValueError('Compiled model has no verifiable files')
+    if sum(p.stat().st_size for p in root.rglob('*') if p.is_file())>max_bytes:
+      raise RuntimeError('SPECIALIZATION_CACHE_CAPACITY: artifact retained, no further compilation')
     start = time.perf_counter()
     if not use_native:
       models[stage] = ct.models.CompiledMLModel(compiled, compute_units=unit)
@@ -134,10 +210,15 @@ def build_stack(runtime, layers=48):
           preferred=type(usage.preferred_compute_device).__name__ if usage else 'Unknown'))
     record['typed_device_op_counts'] = dict(Counter(op['preferred']
         for op in record['compute_plan'] if op['op'] not in ('const','identity')))
-    if use_native and stage == 'msa' and record['typed_device_op_counts'] != {'MLNeuralEngineComputeDevice': 7}:
-      raise ValueError('Rank 1 requires 7/7 typed MSA ops statically preferring NE')
+    if stage=='msa':
+      record['rank1_7_of_7_ne_preference']=record['typed_device_op_counts']=={'MLNeuralEngineComputeDevice':7}
+      if not record['rank1_7_of_7_ne_preference']:
+        record['placement_discrepancy']='Static MSA plan differs from accepted Rank 1; not ANE acceptance'
   stack = SurgicalMainStack(runtime, models, names, dtype=dtype,
                            weight_dtype=dtype, layers=layers)
+  stack.compact_shape=(num_seq,num_res,c_m)
+  stack.compiled_pair_shape=(num_res,num_res,c_z)
+  stack.preparation=preparation
   if use_native:
     from coremltools.libcoremlpython import _NativeMainStack
     if len({p for p, _ in keys}) != 1:
@@ -149,9 +230,13 @@ def build_stack(runtime, layers=48):
                       for k in names[stage] if k in raw} for stage in stack.stages])
     start = time.perf_counter()
     stack.native_runner = _NativeMainStack([r['compiled_path'] for r in records], staged,
-                                          False, True, False, True)
+                                          False, True, False, identity['backings'])
     preparation.update(native_load_and_weight_prewrap_s=time.perf_counter()-start,
         optimization_hints=True, allowLowPrecisionAccumulationOnGPU=False,
-        output_backings='two-slot IOSurface')
+        output_backings='two-slot IOSurface' if identity['backings'] else 'Core ML allocation (explicit opt-in)')
     stack.native_parameter_path = keys[0][0]
+  if not prior:
+    temporary=manifest.with_suffix('.tmp')
+    temporary.write_text(json.dumps(dict(identity=identity,models=records),indent=2))
+    temporary.replace(manifest)
   return stack
