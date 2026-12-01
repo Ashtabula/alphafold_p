@@ -21,12 +21,20 @@ from scripts.prepare_gfp_inputs import GFP
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--inspect-only', action='store_true')
+  parser.add_argument('--retained-environment', action='store_true',
+                      help='Reuse retained scientific packages read-only; keep scratch task-local.')
+  parser.add_argument('--warm-samples', type=int, default=1)
+  parser.add_argument('--profile-runtime', action='store_true',
+                      help='Separate extra inference for API dispatch and host-boundary timing.')
   parser.add_argument('--compact-main-msa', action='store_true')
+  parser.add_argument('--surgical-main', action='store_true',help='Opt-in admitted Cycle 5 r0 diagnostic; shared ANE MSA MLP only')
   parser.add_argument('--backend', choices=['cpu', 'c1', 'c2', 'ane'], default='c2')
   parser.add_argument('--recycles', type=int, choices=[0, 3], default=0)
   parser.add_argument('--subbatch', type=int, default=16)
   parser.add_argument('--msa-file', default='uniref.a3m')
   parser.add_argument('--capture-fused-inputs', action='store_true')
+  parser.add_argument('--capture-two-main-layers', action='store_true',
+                      help='Diagnostic capture of first-pass layers 0 and 1, full and compact.')
   parser.add_argument('--capture-extra-inputs', action='store_true',
                       help='Retain first complete extra-MSA input/output without compaction.')
   parser.add_argument('--label', help='Fresh output directory name; preserves earlier runs.')
@@ -36,6 +44,11 @@ def main():
                       help='Benchmark-only Main Pair layer0 replacement; disabled by default.')
   parser.add_argument('--pair-reference', help='Reference diagnostic output directory.')
   args = parser.parse_args()
+  if args.warm_samples < 1:
+    parser.error('warm-samples must be positive')
+  if args.retained_environment:
+    from scripts.parity_environment import configure
+    configure()
   if args.pair_diagnostic and (args.backend != 'c2' or not args.separate_jax_compile
                                or args.compact_main_msa or args.inspect_only):
     parser.error('Pair diagnostic requires full-shape c2 and separate JAX compilation')
@@ -69,13 +82,15 @@ def main():
                 storage_before={p: shutil.disk_usage(p)._asdict() for p in ('/', str(build))})
   report['source_sha256'] = {f:hashlib.sha256((ROOT/f).read_bytes()).hexdigest() for f in
       ('scripts/benchmark_real_gfp.py','scripts/full_model_pair_diagnostic.py',
-       'alphafold/model/macos_coreml.py','alphafold/model/macos_coreml_pair.py')}
+       'alphafold/model/macos_coreml.py','alphafold/model/macos_coreml_pair.py',
+       'alphafold/model/macos_coreml_surgical.py')}
   from scripts.native_thermal import thermal_state
   report['thermal_state_start'] = thermal_state()
   ticker = HeartbeatTicker('preparing')
   ticker.start()
   runner = None
   pair_probe = None
+  surgical = None
   def checkpoint():
     path = outdir / ('input-inspection.json' if args.inspect_only else 'report.json')
     tmp = path.with_suffix('.tmp')
@@ -146,16 +161,41 @@ def main():
                  num_extra_seq=feat['extra_msa'].shape[-2],
                  num_evoformer_blocks=cfg.model.embeddings_and_evoformer.evoformer_num_block)
       report['coreml_compile_stats'] = rt.compile_stats
+      if args.surgical_main:
+        if args.recycles!=0 or args.backend!='c2' or not args.compact_main_msa or args.pair_diagnostic:
+          raise ValueError('Surgical diagnostic requires r0, c2, guarded Main MSA and no Pair diagnostic')
+        admission=json.loads((ROOT/'.loop/runtime/parity-c5-r0-admission.json').read_text())
+        if admission['status']!='PASS' or not all(admission['gates'].values()):raise ValueError('Surgical admission gate failed')
+        from alphafold.model.macos_coreml_surgical import SurgicalMain
+        candidate_path=build/'parity-c5-dynamic-main3-2/report.json'
+        if hashlib.sha256(candidate_path.read_bytes()).hexdigest()!=admission['source_report_sha256'][str(candidate_path)]:
+          raise ValueError('Surgical source report changed')
+        start_surgical=time.perf_counter();surgical=SurgicalMain.load(rt,json.loads(candidate_path.read_text()))
+        report['surgical_load_s']=time.perf_counter()-start_surgical
+        rt.run_evoformer_block_fused=surgical
       if args.pair_diagnostic:
         from scripts.full_model_pair_diagnostic import PairDiagnostic
         pair_probe = PairDiagnostic(rt, args.pair_diagnostic, outdir, args.pair_reference)
         pair_probe.prepare(len(GFP))
         rt._fused_pair_model = pair_probe
-      if args.capture_fused_inputs:
+      if args.capture_fused_inputs or args.capture_two_main_layers:
         original_call = rt.run_evoformer_block_fused
         captured = [False]
         def capture(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask):
           result = original_call(module_path, layer_idx, msa_act, msa_mask, pair_act, pair_mask)
+          if args.capture_two_main_layers and int(layer_idx) in (0, 1):
+            target = outdir / f'main-layer-{int(layer_idx)}.npz'
+            if not target.exists():
+              from alphafold.model.msa_compaction import main_msa_plan
+              plan, reason = main_msa_plan(msa_act, msa_mask)
+              if plan is None:
+                raise ValueError('Authentic compact capture ineligible: ' + reason)
+              kept, inverse = plan
+              np.savez(target, msa_act=msa_act[kept], msa_mask=msa_mask[kept],
+                       pair_act=pair_act, pair_mask=pair_mask,
+                       msa_out=result[0][kept], pair_out=result[1],
+                       full_msa_act=msa_act, full_msa_out=result[0],
+                       kept=kept, inverse=inverse)
           if not captured[0]:
             captured[0] = True
             np.savez(outdir / 'first-evoformer-tensors.npz', msa_act=msa_act,
@@ -203,12 +243,19 @@ def main():
       report['cold_prediction_includes_jax_compilation'] = True
     checkpoint()
     ticker.stage = 'inference'
-    for temperature in ('cold', 'warm'):
+    report['warm_samples'] = []
+    for temperature in ('cold', *('warm' for _ in range(args.warm_samples))):
       start = time.perf_counter()
       prediction = runner.predict(feat, random_seed=42)
       report[temperature + '_predict_s'] = time.perf_counter() - start
       report[temperature + '_mean_plddt'] = float(np.mean(prediction['plddt']))
       report[temperature + '_ptm'] = float(prediction['ptm'])
+      if surgical and surgical.fallbacks:
+        raise RuntimeError('Surgical coverage failed; retained GPU fallback is not ANE timing evidence')
+      if temperature == 'warm':
+        report['warm_samples'].append(dict(predict_s=report['warm_predict_s'],
+            mean_plddt=report['warm_mean_plddt'], ptm=report['warm_ptm'],
+            thermal_state=thermal_state()))
       checkpoint()
       if temperature == 'cold':
         np.savez(outdir / 'cold-prediction.npz', plddt=prediction['plddt'],
@@ -221,6 +268,18 @@ def main():
         prediction['structure_module']['final_atom_mask'])
     prot = protein.from_prediction(feat, prediction, b_factors=b)
     (outdir / 'unrelaxed.pdb').write_text(protein.to_pdb(prot))
+    if args.profile_runtime and rt:
+      from scripts.parity_runtime_profile import RuntimeProfile
+      ticker.stage = 'inference'
+      with RuntimeProfile(rt) as profile:
+        start = time.perf_counter()
+        profile_prediction = runner.predict(feat, random_seed=42)
+        elapsed = time.perf_counter() - start
+      report['separate_runtime_profile'] = profile.report(elapsed)
+      report['profile_prediction_max_abs_delta'] = dict(
+          plddt=float(np.max(np.abs(profile_prediction['plddt']-prediction['plddt']))),
+          positions=float(np.max(np.abs(profile_prediction['structure_module']['final_atom_positions']-
+                                        prediction['structure_module']['final_atom_positions']))))
     if pair_probe:
       # Separate diagnostic execution: disk IO/comparisons are never speed evidence.
       ticker.stage = 'parity'
@@ -237,6 +296,7 @@ def main():
                     compaction_counts=rt.compaction_counts,
                     fallback_counts=rt.fallback_counts,
                     actual_ane_runtime_telemetry='UNAVAILABLE: compute plan is assignment evidence only')
+    if surgical:report['surgical_main']=surgical.report()
     report['status'] = 'OBSERVED_NOT_ACCEPTED'
     return 0
   except Exception as exc:
@@ -251,6 +311,7 @@ def main():
       runner.close()
     if pair_probe:
       report['pair_diagnostic'] = pair_probe.report()
+    if surgical:report['surgical_main']=surgical.report()
     for stream in (native_stdout, native_stderr):
       stream.flush()
     report['native_ane_compile_failed_occurrences'] = sum(
