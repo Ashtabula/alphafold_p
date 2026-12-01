@@ -17,6 +17,11 @@
 import os
 import pathlib
 import sys
+import ctypes
+import gc
+import time
+import weakref
+from unittest import mock
 
 from absl.testing import absltest
 from alphafold.model import config as af_config
@@ -44,6 +49,90 @@ def _test_coreml_work_dir(subdir: str) -> pathlib.Path:
 
 
 class MacOSPortTest(absltest.TestCase):
+
+  def test_coreml_input_owner_eventually_released_with_gil(self):
+    if sys.platform != 'darwin':
+      self.skipTest('Core ML owner lifetime requires macOS.')
+    # Regression for apple/coremltools#2829: input MLFeatureValues may linger
+    # after predict returns, then release their NumPy owners on a native queue.
+    # The full process exit is also checked by the enclosing validation run.
+    mb = macos_coreml.mb
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1, 4), dtype=macos_coreml.types.fp32)],
+                opset_version=ct.target.macOS15)
+    def prog(x):
+      return mb.add(x=x, y=np.float32(1))
+    mlmodel = ct.convert(prog, convert_to='mlprogram',
+                         minimum_deployment_target=ct.target.macOS15,
+                         compute_units=ct.ComputeUnit.CPU_ONLY)
+    released = []
+    array = np.ones((1, 4), np.float32)
+    finalizer = weakref.finalize(array, lambda: released.append(
+        ctypes.pythonapi.PyGILState_Check()))
+    output = mlmodel.predict({'x': array})
+    np.testing.assert_array_equal(next(iter(output.values())), array + 1)
+    del array
+    deadline = time.monotonic() + 5
+    while not released and time.monotonic() < deadline:
+      gc.collect()
+      time.sleep(0.05)
+    self.assertEqual(released, [1], 'Input owner must be released with GIL, without leaking')
+    self.assertFalse(finalizer.alive)
+
+  def test_prepare_cache_tracks_parameter_contents_and_all_preparation_inputs(self):
+    if sys.platform != 'darwin':
+      self.skipTest('Core ML runtime requires macOS.')
+    # A constant-weight model exposes the stale-weight bug directly without
+    # making compilation timing or native compiler availability the assertion.
+    params = {'evo/pair_transition/input_layer_norm': {
+        'scale': np.ones((2, 3), np.float32)}}
+    rt = macos_coreml.CoreMLHybridRuntime(
+        enabled_subgraphs=('pair_transition',), inspect_first_layer_plan=False,
+        work_dir=_test_coreml_work_dir('prepare_identity'))
+    self.addCleanup(rt.close)
+    def build(p, prefix, *args, **kwargs):
+      value = p[prefix + '/input_layer_norm']['scale'].copy()
+      return mock.Mock(predict=lambda feed: {'out': feed['x'] + value[0]})
+    settings = dict(num_res=2, num_seq=3, num_extra_seq=4,
+                    evoformer_prefix='evo', extra_msa_prefix='extra',
+                    structure_prefix='structure', num_evoformer_blocks=2,
+                    extra_msa_chunk_seq=2, extra_msa_chunk_res=1)
+    with mock.patch.object(macos_coreml, 'build_transition_coreml', side_effect=build) as builder:
+      rt.prepare(params, **settings)
+      self.assertEqual(builder.call_count, 2)
+      rt.prepare(params, **settings)
+      self.assertEqual(builder.call_count, 2)
+      replacement = jax.tree_util.tree_map(lambda x: x.copy(), params)
+      replacement['evo/pair_transition/input_layer_norm']['scale'] *= 7
+      rt.prepare(replacement, **settings)
+      self.assertEqual(builder.call_count, 4)
+      self.assertEqual(rt._models[('evo/pair_transition', 0)].predict({'x': 0})['out'], 7)
+      # In-place updates must invalidate too.
+      replacement['evo/pair_transition/input_layer_norm']['scale'] *= 2
+      rt.prepare(replacement, **settings)
+      self.assertEqual(builder.call_count, 6)
+      for key, value in (('num_evoformer_blocks', 1), ('extra_msa_prefix', 'new_extra'),
+                         ('structure_prefix', 'new_structure'), ('extra_msa_chunk_seq', 1),
+                         ('extra_msa_chunk_res', 2), ('num_res', 3), ('num_seq', 4),
+                         ('num_extra_seq', 5)):
+        settings[key] = value
+        generation = rt.preparation_generation
+        rt.prepare(replacement, **settings)
+        self.assertEqual(rt.preparation_generation, generation + 1, key)
+      renamed = {k.replace('evo/', 'other/'): v for k, v in replacement.items()}
+      settings['evoformer_prefix'] = 'other'
+      rt.prepare(renamed, **settings)
+      self.assertNotIn(('evo/pair_transition', 0), rt._models)
+      self.assertIn(('other/pair_transition', 0), rt._models)
+      # Preserve failed preparation evidence and allow an unchanged retry.
+      rt.close()
+      builder.side_effect = RuntimeError('transient preparation failure')
+      failed = rt.prepare(renamed, **settings)
+      self.assertTrue(failed['failed_subgraphs'])
+      builder.side_effect = build
+      recovered = rt.prepare(renamed, **settings)
+      self.assertFalse(recovered['failed_subgraphs'])
+      self.assertTrue(failed['failed_subgraphs'])
+      self.assertIn(('other/pair_transition', 0), rt._models)
 
   def test_openmm_platform_selection_no_cuda_crash(self):
     cpu_plat = amber_minimize.select_openmm_platform(use_gpu=False)
@@ -578,7 +667,14 @@ class MacOSPortTest(absltest.TestCase):
     def _boom(*args, **kwargs):
       raise RuntimeError("injected Core ML pure_callback failure")
 
+    original_call = cml_runner._coreml_runtime.run_evoformer_block_fused
+    # Populate the compiled executable, then fail from that same callback on
+    # repeated prediction. Recovery must not reuse stale dispatch decisions.
+    print('fallback regression: initial hybrid prediction', flush=True)
+    first_out = cml_runner.predict(proc_feat, random_seed=0)
+    before = dict(cml_runner._coreml_runtime.call_counts)
     cml_runner._coreml_runtime.run_evoformer_block_fused = _boom
+    print('fallback regression: injecting callback failure', flush=True)
     fallback_out = cml_runner.predict(proc_feat, random_seed=0)
 
     self.assertEqual(
@@ -597,6 +693,28 @@ class MacOSPortTest(absltest.TestCase):
         rtol=1e-5,
         atol=1e-5,
     )
+    cml_runner._coreml_runtime.run_evoformer_block_fused = original_call
+    for _ in range(2):
+      print('fallback regression: recovered hybrid prediction', flush=True)
+      recovered = cml_runner.predict(proc_feat, random_seed=0)
+      np.testing.assert_allclose(recovered['plddt'], first_out['plddt'], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(
+          recovered['structure_module']['final_atom_positions'],
+          first_out['structure_module']['final_atom_positions'], rtol=1e-5, atol=1e-5)
+    self.assertEqual(cml_runner._coreml_runtime.fallback_counts['predict_runtime_fallback'], 1)
+    self.assertGreater(sum(cml_runner._coreml_runtime.call_counts.values()), sum(before.values()))
+    # A new feature shape forces JAX retracing while using the same weights.
+    cml_runner.config.data.eval.max_msa_clusters = 6
+    retraced_feat = cml_runner.process_features(raw_feat, random_seed=0)
+    print('fallback regression: changed-shape hybrid prediction', flush=True)
+    retraced = cml_runner.predict(retraced_feat, random_seed=0)
+    print('fallback regression: changed-shape JAX reference', flush=True)
+    jax_retraced = jax_runner.predict(retraced_feat, random_seed=0)
+    np.testing.assert_allclose(retraced['plddt'], jax_retraced['plddt'], rtol=1e-3, atol=1e-2)
+    np.testing.assert_allclose(
+        retraced['structure_module']['final_atom_positions'],
+        jax_retraced['structure_module']['final_atom_positions'], rtol=1e-3, atol=1e-2)
+    self.assertEqual(cml_runner._coreml_runtime.fallback_counts['predict_runtime_fallback'], 1)
     cml_runner.close()
 
   def test_run_model_template_enabled_coreml_parity(self):
@@ -711,6 +829,9 @@ class MacOSPortTest(absltest.TestCase):
     msa_np = rng.standard_normal((s_extra, n_res, c_m)).astype(np.float32) * 0.5
     msa_mask_np = np.ones((s_extra, n_res), dtype=np.float32)
     msa_mask_np[-3:, :] = 0.0
+    # An entirely masked residue column exercises GlobalAttention's uniform
+    # all-masked softmax. Masked rows still carry nonzero activations and biases.
+    msa_mask_np[:, -1] = 0.0
     pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32) * 0.5
     pair_mask_np = np.ones((n_res, n_res), dtype=np.float32)
 
@@ -788,10 +909,9 @@ class MacOSPortTest(absltest.TestCase):
     out_msa, out_pair = rt_fp32.run_extra_msa_block_fused(
         prefix, 0, msa_np, msa_mask_np, pair_np, pair_mask_np
     )
-    # Check exact parity on all active (unmasked) MSA entries and the full pair output.
-    active = msa_mask_np > 0
+    # Masked representations matter for all-masked attention and must agree too.
     np.testing.assert_allclose(
-        out_msa[active], np.asarray(ref_out["msa"])[active], rtol=1e-3, atol=1e-4
+        out_msa, np.asarray(ref_out["msa"]), rtol=1e-3, atol=1e-4
     )
     np.testing.assert_allclose(out_pair, np.asarray(ref_out["pair"]), rtol=1e-3, atol=1e-4)
     rt_fp32.close()

@@ -89,6 +89,10 @@ def write_heartbeat(stage: str, extra: Optional[Dict[str, Any]] = None) -> None:
   }
   if extra:
     payload.update(extra)
+  from scripts.native_thermal import thermal_state
+  measured_thermal_state = thermal_state()
+  if measured_thermal_state is not None:
+    payload['thermal_state'] = measured_thermal_state
   tmp = hb_path + ".tmp"
   with open(tmp, "w", encoding="utf-8") as f:
     json.dump(payload, f)
