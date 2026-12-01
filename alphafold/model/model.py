@@ -16,6 +16,7 @@
 
 import copy
 import sys
+import time
 from typing import Any, Mapping, Optional, Sequence
 
 from absl import logging
@@ -93,8 +94,11 @@ class RunModel:
       coreml_subgraphs: Optional[Sequence[str]] = None,
       coreml_work_dir: Optional[str] = None,
       coreml_compact_main_msa: bool = False,
+      coreml_experimental_ane_main_stack: bool = False,
   ):
     self.config = copy.deepcopy(config)
+    if coreml_experimental_ane_main_stack and not (use_coreml and coreml_compact_main_msa):
+      raise ValueError('Experimental ANE Main stack requires use_coreml and coreml_compact_main_msa')
     if subbatch_size is not None:
       self.config.model.global_config.subbatch_size = int(subbatch_size)
     self.params = params
@@ -114,6 +118,7 @@ class RunModel:
             enabled_subgraphs=subgraphs,
             work_dir=coreml_work_dir,
             compact_main_msa=coreml_compact_main_msa,
+            experimental_ane_main_stack=coreml_experimental_ane_main_stack,
         )
       else:
         logging.warning(
@@ -258,13 +263,16 @@ class RunModel:
             else 0
         )
         if num_res > 0:
+          preparation_start = time.perf_counter()
           self._coreml_runtime.prepare(
               self.params,
               num_res=num_res,
               num_seq=num_seq,
               num_extra_seq=num_extra_seq,
               num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
+              templates_enabled=bool(evo_cfg.template.enabled),
           )
+          self.last_coreml_prepare_s = time.perf_counter() - preparation_start
         generation = self._coreml_runtime.preparation_generation
         # Dispatch availability is selected while tracing. Include preparation
         # generation in the static JIT key instead of destroying executables

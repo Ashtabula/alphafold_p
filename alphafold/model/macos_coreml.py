@@ -1488,6 +1488,7 @@ class CoreMLHybridRuntime:
       work_dir: Optional[str | pathlib.Path] = None,
       inspect_first_layer_plan: bool = True,
       compact_main_msa: bool = False,
+      experimental_ane_main_stack: bool = False,
   ):
     self.precision_name = precision
     self.compute_units_name = compute_units
@@ -1496,6 +1497,12 @@ class CoreMLHybridRuntime:
     self.enabled_subgraphs = tuple(enabled_subgraphs)
     self.inspect_first_layer_plan = inspect_first_layer_plan
     self.compact_main_msa = bool(compact_main_msa)
+    if experimental_ane_main_stack and not compact_main_msa:
+      raise ValueError('Experimental ANE Main stack requires compact_main_msa')
+    if experimental_ane_main_stack and compute_units != 'CPU_AND_GPU':
+      raise ValueError('Experimental ANE Main stack requires the GPU base runtime')
+    self.experimental_ane_main_stack = bool(experimental_ane_main_stack)
+    self.surgical_main_stack = None
     self.compaction_counts = {}
     self._compact_msa_models = {}
     self._compact_msa_failed = set()
@@ -1541,6 +1548,7 @@ class CoreMLHybridRuntime:
       num_evoformer_blocks: Optional[int] = None,
       extra_msa_chunk_seq: int = 512,
       extra_msa_chunk_res: int = 64,
+      templates_enabled: bool = False,
   ) -> Dict[str, Any]:
     """Compiles Core ML subgraphs for the given Haiku params and sequence length."""
     # Shape alone cannot identify either constant-weight models or the extracted
@@ -1559,6 +1567,7 @@ class CoreMLHybridRuntime:
         num_evoformer_blocks, extra_msa_chunk_seq, extra_msa_chunk_res,
         tuple(self.enabled_subgraphs), self.compute_precision, self.compute_units,
         self.inspect_first_layer_plan, str(self.work_dir),
+        self.experimental_ane_main_stack, templates_enabled,
     )
     if self._preparation_key == preparation_key:
       return self.compile_stats
@@ -1886,6 +1895,21 @@ class CoreMLHybridRuntime:
         "work_dir": str(self.work_dir),
         "failed_subgraphs": failed_subgraphs,
     }
+    if self.experimental_ane_main_stack:
+      if (num_res, num_seq, num_evoformer_blocks) != (238, 512, 48) or templates_enabled:
+        self.compact_main_msa = False
+        self.compile_stats['experimental_main_stack_unavailable'] = 'unsupported_shape_or_templates'
+      else:
+        try:
+          from alphafold.model.macos_coreml_stack_builder import build_stack
+          self.surgical_main_stack = build_stack(self, layers=num_evoformer_blocks)
+          self.compact_main_msa = True
+        except Exception as exc:
+          self.surgical_main_stack = None
+          self.compact_main_msa = False
+          self.fallback_counts['experimental_main_stack_prepare'] = self.fallback_counts.get(
+              'experimental_main_stack_prepare', 0) + 1
+          self.compile_stats['experimental_main_stack_error'] = repr(exc)
     # A partial failure must remain retryable, including at the same shape.
     if not failed_subgraphs:
       self._preparation_key = preparation_key
@@ -2236,6 +2260,7 @@ class CoreMLHybridRuntime:
 
   def close(self) -> None:
     """Releases compiled Core ML model references to free unified memory."""
+    self.surgical_main_stack = None
     self._models.clear()
     self._compact_msa_models.clear()
     self._compact_msa_failed.clear()

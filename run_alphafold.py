@@ -25,6 +25,16 @@ import sys
 import time
 from typing import Any, Callable, Dict, Union
 
+# Native binding selection must precede the model's Core ML imports. The flag
+# remains opt-in, and absent binaries leave the stock fp32 stack contract intact.
+if __name__ == '__main__' and any(arg in (
+    '--coreml_experimental_fp16_bridge', '--coreml_experimental_fp16_bridge=true')
+    for arg in sys.argv[1:]):
+  from alphafold.model.macos_coreml_stack_builder import enable_native_fp16_bridge
+  if not os.environ.get('LOOP_BUILD_ROOT'):
+    raise ValueError('Experimental bridge requires task-local LOOP_BUILD_ROOT')
+  enable_native_fp16_bridge(os.environ['LOOP_BUILD_ROOT'])
+
 from absl import app
 from absl import flags
 from absl import logging
@@ -280,6 +290,12 @@ flags.DEFINE_enum(
 )
 flags.DEFINE_boolean('coreml_compact_main_msa', False,
                      'Experimental guarded Main MSA padding compaction; opt-in only.')
+flags.DEFINE_boolean('coreml_experimental_ane_main_stack', False,
+                     'Experimental ANE Main MLP stack; requires use_coreml and '
+                     'coreml_compact_main_msa. Builds models from runtime weights.')
+flags.DEFINE_boolean('coreml_experimental_fp16_bridge', False,
+                     'Explicitly load the hash-verified task-local experimental '
+                     'fp16 binding before Core ML imports; missing binding uses fp32.')
 flags.DEFINE_enum(
     'coreml_compute_units',
     'CPU_AND_GPU',
@@ -456,6 +472,15 @@ def predict_structure(
     )
     t_diff = time.time() - t_0
     timings[f'predict_and_compile_{model_name}'] = t_diff
+    prepare_s = getattr(model_runner, 'last_coreml_prepare_s', None)
+    if isinstance(prepare_s, (float, int)):
+      runtime = getattr(model_runner, '_coreml_runtime', None)
+      lazy_prepare = runtime.compile_stats.get('compact_prepare_s', {}) if runtime else {}
+      lazy_s = sum(lazy_prepare.values())
+      timings[f'coreml_prepare_{model_name}'] = prepare_s + lazy_s
+      timings[f'coreml_compact_lazy_prepare_{model_name}'] = lazy_s
+      timings[f'predict_and_jax_compile_{model_name}'] = (
+          t_diff - prepare_s - lazy_s)
     logging.info(
         'Total JAX model %s on %s predict time (includes compilation time, see'
         ' --benchmark): %.1fs',
@@ -775,6 +800,7 @@ def main(argv):
         coreml_precision=FLAGS.coreml_precision,
         coreml_compute_units=FLAGS.coreml_compute_units,
         coreml_compact_main_msa=FLAGS.coreml_compact_main_msa,
+        coreml_experimental_ane_main_stack=FLAGS.coreml_experimental_ane_main_stack,
     )
 
   for model_name in model_names:
