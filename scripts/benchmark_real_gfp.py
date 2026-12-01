@@ -21,6 +21,11 @@ from scripts.prepare_gfp_inputs import GFP
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--inspect-only', action='store_true')
+  parser.add_argument('--retained-environment', action='store_true',
+                      help='Reuse retained scientific packages read-only; keep scratch task-local.')
+  parser.add_argument('--warm-samples', type=int, default=1)
+  parser.add_argument('--profile-runtime', action='store_true',
+                      help='Separate extra inference for API dispatch and host-boundary timing.')
   parser.add_argument('--compact-main-msa', action='store_true')
   parser.add_argument('--backend', choices=['cpu', 'c1', 'c2', 'ane'], default='c2')
   parser.add_argument('--recycles', type=int, choices=[0, 3], default=0)
@@ -36,6 +41,11 @@ def main():
                       help='Benchmark-only Main Pair layer0 replacement; disabled by default.')
   parser.add_argument('--pair-reference', help='Reference diagnostic output directory.')
   args = parser.parse_args()
+  if args.warm_samples < 1:
+    parser.error('warm-samples must be positive')
+  if args.retained_environment:
+    from scripts.parity_environment import configure
+    configure()
   if args.pair_diagnostic and (args.backend != 'c2' or not args.separate_jax_compile
                                or args.compact_main_msa or args.inspect_only):
     parser.error('Pair diagnostic requires full-shape c2 and separate JAX compilation')
@@ -203,12 +213,17 @@ def main():
       report['cold_prediction_includes_jax_compilation'] = True
     checkpoint()
     ticker.stage = 'inference'
-    for temperature in ('cold', 'warm'):
+    report['warm_samples'] = []
+    for temperature in ('cold', *('warm' for _ in range(args.warm_samples))):
       start = time.perf_counter()
       prediction = runner.predict(feat, random_seed=42)
       report[temperature + '_predict_s'] = time.perf_counter() - start
       report[temperature + '_mean_plddt'] = float(np.mean(prediction['plddt']))
       report[temperature + '_ptm'] = float(prediction['ptm'])
+      if temperature == 'warm':
+        report['warm_samples'].append(dict(predict_s=report['warm_predict_s'],
+            mean_plddt=report['warm_mean_plddt'], ptm=report['warm_ptm'],
+            thermal_state=thermal_state()))
       checkpoint()
       if temperature == 'cold':
         np.savez(outdir / 'cold-prediction.npz', plddt=prediction['plddt'],
@@ -221,6 +236,18 @@ def main():
         prediction['structure_module']['final_atom_mask'])
     prot = protein.from_prediction(feat, prediction, b_factors=b)
     (outdir / 'unrelaxed.pdb').write_text(protein.to_pdb(prot))
+    if args.profile_runtime and rt:
+      from scripts.parity_runtime_profile import RuntimeProfile
+      ticker.stage = 'inference'
+      with RuntimeProfile(rt) as profile:
+        start = time.perf_counter()
+        profile_prediction = runner.predict(feat, random_seed=42)
+        elapsed = time.perf_counter() - start
+      report['separate_runtime_profile'] = profile.report(elapsed)
+      report['profile_prediction_max_abs_delta'] = dict(
+          plddt=float(np.max(np.abs(profile_prediction['plddt']-prediction['plddt']))),
+          positions=float(np.max(np.abs(profile_prediction['structure_module']['final_atom_positions']-
+                                        prediction['structure_module']['final_atom_positions']))))
     if pair_probe:
       # Separate diagnostic execution: disk IO/comparisons are never speed evidence.
       ticker.stage = 'parity'
