@@ -1,6 +1,6 @@
 # AlphaFold2 on macOS: final engineering report
 
-Report-only closeout, 2026-12-01 UTC. Private development repository: **Ashtabula/alphafold_p**. Goal `chatgpt-alphafold-ane-gpt-20261130-1348`, run `run-3502b1172732ff5a79b866edd963a62f5071a34369f09396e28f9f61119766a4`, finalization cycle 7. Engineering and review executor: GPT/Codex CLI; no paid API or AGY fallback.
+Report-only closeout, 2026-12-01 UTC. Private development repository: **Ashtabula/alphafold_p**. Goal `chatgpt-alphafold-ane-gpt-20261130-1348`, run `run-3502b1172732ff5a79b866edd963a62f5071a34369f09396e28f9f61119766a4`, finalization cycle 7 with a Cycle 8 provenance-only addendum. Engineering and review executor: GPT/Codex CLI; no paid API or AGY fallback.
 
 ## Outcome and authority
 
@@ -27,6 +27,42 @@ The checkout was freshly admitted from private `experiment/gfp-coreml-runtime-fi
 All listed older checkpoints remain preserved. Cycle 6 is the latest engineering source reference; Cycle 4 is the isolated guarded-GPU milestone. These are experimental checkpoints, not claims of production certification. Final commit SHA, exact remote readback, report SHA256 and fresh-clone path are recorded in `.loop/runtime/closeout-final-verification.json` and the scoped `git-source/*/result.json`, `git-push/*/result.json` receipts. A report cannot embed its own final Git commit hash without changing that hash; the final handoff identifies it explicitly.
 
 Cycle reports and detail: [validation](ane_gpt_validation.md), [C2](ane_gpt_cycle2.md), [C3](ane_gpt_cycle3.md), [C4](ane_gpt_cycle4.md), [C5](ane_gpt_cycle5.md), [C6](ane_gpt_cycle6.md), [input provenance C2](input_provenance_cycle2.md), [input provenance C3](input_provenance_cycle3.md). Their earlier future-work paragraphs are historical, superseded by closeout.
+
+## Cycle 8 provenance-only closeout addendum
+
+Cycle 7 published this report at private branch `experiment/gpt-ane-final-report-20261201`, commit `4c312a3955a8bed0860449e293afe4cb5ada0900`, report blob `e262508f8a87ed11d710b921d7853c19f5b0627d`, SHA256 `5047a7c576826ad05c058a13651cc0aa4958c393c5c4cd4b07474d0b48acef91`. Both retained independent reviews recommended DONE for amended closeout and NOT_ACHIEVED for the original ANE objective. The Controller's actual Cycle 7 decision was CONTINUE with `source_checks_accepted=false`. The review recommendations did not terminate the Goal. Cycle 8 only inspects provenance, records that discrepancy and publishes this documentation correction; it runs no optimization, prediction, compilation, dependency installation or regression campaign.
+
+Authenticated GitHub `fetch_file` reads in Cycle 8 returned the full contents of these files at that exact private commit, before upstream inspection:
+
+| Producer/report path | Returned Git blob | Necessary authentic inputs and generated outputs inspected |
+|---|---|---|
+| [prepare_gfp_inputs.py](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/scripts/prepare_gfp_inputs.py) | `277db6f7077e7e77492f70af0bff7500e7e7b2b3` | Owner sequence; official parameter archive extraction/checksum; ColabFold env-mode ticket/result and component MSA extraction |
+| [benchmark_real_gfp.py](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/scripts/benchmark_real_gfp.py) | `06bb635d08755887562923a421cdc2ba68af7a67` | Retained UniRef MSA and model_3_ptm parameters; seed42/features; model conversion, captures and predictions; separate diagnostic execution |
+| [setup_macos_env.py](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/scripts/setup_macos_env.py) | `076611131733e545382af3f50e301bb07bb7a9a7` | Chemical-table original/fallback URLs, existing-file reuse and venv requirements |
+| [prepare_coreml_binding_repair.py](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/scripts/prepare_coreml_binding_repair.py) | `334a2b1ca5888c9d9fc0218f13caf637b04b4db9` | Apple base/repair revisions, source archive, NumPy headers and vendored build inputs; bounded deallocator patch and preserved installed-library backup |
+| [prepare_structure_analysis.py](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/scripts/prepare_structure_analysis.py) | `c3a2d7e7c5f071c9041ad04df8d0e6576d9386f7` | RCSB PDBs, resolved DSSP source, metadata-selected TM-tools wheel with checksum; generated structure-analysis dependencies |
+| [Published final report](https://github.com/Ashtabula/alphafold_p/blob/4c312a3955a8bed0860449e293afe4cb5ada0900/docs/ALPHAFOLD2_MACOS_FINAL_REPORT.md) | `e262508f8a87ed11d710b921d7853c19f5b0627d` | Prior report/source publication, observations, retained failures and input hashes |
+
+Subsequent exact HTTPS browser reads established these results; READ means content inspection, not a newly executed download/build or a guarantee of future availability:
+
+| Exact source/distribution URL | Revision/authority and observed result |
+|---|---|
+| [AF2 parameter producer](https://raw.githubusercontent.com/google-deepmind/alphafold/v2.3.2/scripts/download_alphafold_params.sh) | READ, official v2.3.2 source, file `scripts/download_alphafold_params.sh`; identifies the 2022-12-06 archive and extraction procedure |
+| [AF2 parameter documentation](https://github.com/google-deepmind/alphafold/blob/v2.3.2/README.md) | READ, official v2.3.2 distribution authority; model-parameter section links the archive and describes pTM models |
+| [AF2 archive](https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar) | UNAVAILABLE through browser: “not accessible via this tool,” no HTTP status returned. This is not an unavailable-original-input finding: archive, extracted model_3_ptm and successful retrieval receipt remain task-local. Upstream documentation authenticates the URL, not the project's checksum constant |
+| [ColabFold MSA producer](https://raw.githubusercontent.com/sokrypton/ColabFold/v1.5.5/colabfold/colabfold.py) | READ, upstream v1.5.5 file `colabfold/colabfold.py`; inspected env mode, `https://api.colabfold.com` host, ticket submission/poll/download and UniRef/environment components. No new ticket submitted; retained result is used. Historical MSA byte identity remains unverified |
+| [AF2 Dockerfile](https://raw.githubusercontent.com/google-deepmind/alphafold/v2.3.2/docker/Dockerfile) | READ, official v2.3.2 chemical-table setup source; opening lines59–60 confirmed the exact project-pinned OpenStructure URL after an inconclusive text search. This authenticates its origin, not original/fallback byte identity |
+| [Project-pinned chemical table](https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt) | UNAVAILABLE through browser without HTTP status; earlier Runner HTTP403 remains historical. Retained fallback table exists; equivalence to this original is unverified |
+| [Established bootstrap fallback](https://raw.githubusercontent.com/sokrypton/alphafold/main/alphafold/common/stereo_chemical_props.txt) | READ, mutable community source, bond/angle table inspected; it is already explicit in the published setup producer, not a new substitute manufactured for closeout |
+| [Apple base source](https://raw.githubusercontent.com/apple/coremltools/428d4b2658dfc44194f27f4f36870751be402ff7/coremlpython/CoreMLPythonArray.mm) | READ, exact Apple revision and file; retains NumPy owner without the later explicit deallocator |
+| [Apple repair source](https://raw.githubusercontent.com/apple/coremltools/a207b1a3452eafe02f2d870f486287834af2c82d/coremlpython/CoreMLPythonArray.mm) | READ, exact Apple revision and file; explicit deallocator acquires GIL for NumPy owner release |
+| [Apple 9.0 release](https://github.com/apple/coremltools/releases/tag/9.0) and [upstream repair PR2829](https://github.com/apple/coremltools/pull/2829) | READ, official Apple distribution/review authority; patched9.0 must not be represented as stock9.0 |
+| [1GFL](https://files.rcsb.org/download/1GFL.pdb), [1W7S](https://files.rcsb.org/download/1W7S.pdb), [1EMA](https://files.rcsb.org/download/1EMA.pdb) | READ, actual GFP PDB text from official RCSB distribution; retained comparison bytes/receipts remain the benchmark authority, not current page identity |
+| [TM-tools0.3.0](https://pypi.org/project/tmtools/0.3.0/) | READ, version-specific PyPI distribution page. Current browser text search did not expose the earlier recorded wheel checksum; earlier wheel retrieval/hash evidence remains separate |
+
+Locally missing generated models, compiler products or captures would require their producing code, authentic parameters/MSA and the native runtime; their absence alone would not establish loss of an indispensable original. The existing authentic GFP FASTA, UniRef MSA, extracted parameters, service result archive, chemical table, reference PDBs, wheel and receipts remain inspectable. No new substitute or synthetic primary evidence was created. Historical MSA identity, chemical-table equivalence and actual ANE utilization remain limited exactly as described elsewhere in this report.
+
+The read-only inspection of the supplied Controller release's `scripts/loop_controller/review_rules.py:157` found that `are_source_checks_complete` requires every distribution entry to have an observed URL and a status other than UNAVAILABLE. Thus truthful browser limitations can keep that protocol gate false despite retained inputs. This addendum does not remove those failed reads, edit policy, relabel them READ, assert Controller acceptance, or authorize another engineering cycle. The original ANE goal remains NOT_ACHIEVED. The requested terminal outcome is report-only closeout; if the unchanged protocol still rejects these records, record a terminal/held provenance-verification blocker and cease optimization, as the owner instructed.
 
 ## Hardware, software and storage
 
