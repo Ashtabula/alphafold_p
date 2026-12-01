@@ -17,6 +17,11 @@
 import os
 import pathlib
 import sys
+import ctypes
+import gc
+import time
+import weakref
+from unittest import mock
 
 from absl.testing import absltest
 from alphafold.model import config as af_config
@@ -44,6 +49,90 @@ def _test_coreml_work_dir(subdir: str) -> pathlib.Path:
 
 
 class MacOSPortTest(absltest.TestCase):
+
+  def test_coreml_input_owner_eventually_released_with_gil(self):
+    if sys.platform != 'darwin':
+      self.skipTest('Core ML owner lifetime requires macOS.')
+    # Regression for apple/coremltools#2829: input MLFeatureValues may linger
+    # after predict returns, then release their NumPy owners on a native queue.
+    # The full process exit is also checked by the enclosing validation run.
+    mb = macos_coreml.mb
+    @mb.program(input_specs=[mb.TensorSpec(shape=(1, 4), dtype=macos_coreml.types.fp32)],
+                opset_version=ct.target.macOS15)
+    def prog(x):
+      return mb.add(x=x, y=np.float32(1))
+    mlmodel = ct.convert(prog, convert_to='mlprogram',
+                         minimum_deployment_target=ct.target.macOS15,
+                         compute_units=ct.ComputeUnit.CPU_ONLY)
+    released = []
+    array = np.ones((1, 4), np.float32)
+    finalizer = weakref.finalize(array, lambda: released.append(
+        ctypes.pythonapi.PyGILState_Check()))
+    output = mlmodel.predict({'x': array})
+    np.testing.assert_array_equal(next(iter(output.values())), array + 1)
+    del array
+    deadline = time.monotonic() + 5
+    while not released and time.monotonic() < deadline:
+      gc.collect()
+      time.sleep(0.05)
+    self.assertEqual(released, [1], 'Input owner must be released with GIL, without leaking')
+    self.assertFalse(finalizer.alive)
+
+  def test_prepare_cache_tracks_parameter_contents_and_all_preparation_inputs(self):
+    if sys.platform != 'darwin':
+      self.skipTest('Core ML runtime requires macOS.')
+    # A constant-weight model exposes the stale-weight bug directly without
+    # making compilation timing or native compiler availability the assertion.
+    params = {'evo/pair_transition/input_layer_norm': {
+        'scale': np.ones((2, 3), np.float32)}}
+    rt = macos_coreml.CoreMLHybridRuntime(
+        enabled_subgraphs=('pair_transition',), inspect_first_layer_plan=False,
+        work_dir=_test_coreml_work_dir('prepare_identity'))
+    self.addCleanup(rt.close)
+    def build(p, prefix, *args, **kwargs):
+      value = p[prefix + '/input_layer_norm']['scale'].copy()
+      return mock.Mock(predict=lambda feed: {'out': feed['x'] + value[0]})
+    settings = dict(num_res=2, num_seq=3, num_extra_seq=4,
+                    evoformer_prefix='evo', extra_msa_prefix='extra',
+                    structure_prefix='structure', num_evoformer_blocks=2,
+                    extra_msa_chunk_seq=2, extra_msa_chunk_res=1)
+    with mock.patch.object(macos_coreml, 'build_transition_coreml', side_effect=build) as builder:
+      rt.prepare(params, **settings)
+      self.assertEqual(builder.call_count, 2)
+      rt.prepare(params, **settings)
+      self.assertEqual(builder.call_count, 2)
+      replacement = jax.tree_util.tree_map(lambda x: x.copy(), params)
+      replacement['evo/pair_transition/input_layer_norm']['scale'] *= 7
+      rt.prepare(replacement, **settings)
+      self.assertEqual(builder.call_count, 4)
+      self.assertEqual(rt._models[('evo/pair_transition', 0)].predict({'x': 0})['out'], 7)
+      # In-place updates must invalidate too.
+      replacement['evo/pair_transition/input_layer_norm']['scale'] *= 2
+      rt.prepare(replacement, **settings)
+      self.assertEqual(builder.call_count, 6)
+      for key, value in (('num_evoformer_blocks', 1), ('extra_msa_prefix', 'new_extra'),
+                         ('structure_prefix', 'new_structure'), ('extra_msa_chunk_seq', 1),
+                         ('extra_msa_chunk_res', 2), ('num_res', 3), ('num_seq', 4),
+                         ('num_extra_seq', 5)):
+        settings[key] = value
+        generation = rt.preparation_generation
+        rt.prepare(replacement, **settings)
+        self.assertEqual(rt.preparation_generation, generation + 1, key)
+      renamed = {k.replace('evo/', 'other/'): v for k, v in replacement.items()}
+      settings['evoformer_prefix'] = 'other'
+      rt.prepare(renamed, **settings)
+      self.assertNotIn(('evo/pair_transition', 0), rt._models)
+      self.assertIn(('other/pair_transition', 0), rt._models)
+      # Preserve failed preparation evidence and allow an unchanged retry.
+      rt.close()
+      builder.side_effect = RuntimeError('transient preparation failure')
+      failed = rt.prepare(renamed, **settings)
+      self.assertTrue(failed['failed_subgraphs'])
+      builder.side_effect = build
+      recovered = rt.prepare(renamed, **settings)
+      self.assertFalse(recovered['failed_subgraphs'])
+      self.assertTrue(failed['failed_subgraphs'])
+      self.assertIn(('other/pair_transition', 0), rt._models)
 
   def test_openmm_platform_selection_no_cuda_crash(self):
     cpu_plat = amber_minimize.select_openmm_platform(use_gpu=False)
@@ -447,8 +536,8 @@ class MacOSPortTest(absltest.TestCase):
 
     ref_out = jax_runner.predict(proc_feat, random_seed=0)
 
-    work_dir = _test_coreml_work_dir("run_model_hybrid")
-    cml_runner = af_model.RunModel(
+    work_dir = _test_coreml_work_dir("run_model_hybrid_fused")
+    cml_fused_runner = af_model.RunModel(
         cfg,
         params=shared_params,
         subbatch_size=16,
@@ -457,9 +546,51 @@ class MacOSPortTest(absltest.TestCase):
         coreml_compute_units="CPU_ONLY",
         coreml_work_dir=str(work_dir),
     )
+    fused_out = cml_fused_runner.predict(proc_feat, random_seed=0)
+
+    # Confirm default fused Core ML Evoformer + Extra-MSA Stack were invoked.
+    self.assertIsNotNone(cml_fused_runner._coreml_runtime)
+    fused_calls = cml_fused_runner._coreml_runtime.call_counts
+    self.assertEqual(
+        cml_fused_runner._coreml_runtime.compile_stats.get("compiled_models"),
+        5,
+    )
+    self.assertGreater(
+        fused_calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/fused_block", 0),
+        0,
+    )
+    self.assertGreater(
+        fused_calls.get("alphafold/alphafold_iteration/evoformer/extra_msa_stack/fused_extra_block", 0),
+        0,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fused_out["plddt"]),
+        np.asarray(ref_out["plddt"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fused_out["structure_module"]["final_atom_positions"]),
+        np.asarray(ref_out["structure_module"]["final_atom_positions"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    cml_fused_runner.close()
+
+    # Also verify legacy per-op subgraph mode remains functional.
+    legacy_work_dir = _test_coreml_work_dir("run_model_hybrid_legacy")
+    cml_runner = af_model.RunModel(
+        cfg,
+        params=shared_params,
+        subbatch_size=16,
+        use_coreml=True,
+        coreml_precision="fp32",
+        coreml_compute_units="CPU_ONLY",
+        coreml_subgraphs=macos_coreml.CoreMLHybridRuntime.LEGACY_PER_OP_SUBGRAPHS,
+        coreml_work_dir=str(legacy_work_dir),
+    )
     hybrid_out = cml_runner.predict(proc_feat, random_seed=0)
 
-    # Confirm Core ML subgraphs were actually invoked during RunModel.predict.
     self.assertIsNotNone(cml_runner._coreml_runtime)
     calls = cml_runner._coreml_runtime.call_counts
     self.assertGreater(
@@ -492,6 +623,328 @@ class MacOSPortTest(absltest.TestCase):
         atol=1e-2,
     )
     cml_runner.close()
+
+  def test_run_model_coreml_runtime_fallback_to_jax_cpu(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML fallback test requires macOS.")
+
+    from alphafold.data import parsers
+    from alphafold.data import pipeline as af_pipeline
+
+    cfg = af_config.model_config("model_3")
+    cfg.data.common.num_recycle = 0
+    cfg.model.num_recycle = 0
+    cfg.data.eval.max_msa_clusters = 8
+    cfg.data.common.max_extra_msa = 8
+    cfg.model.embeddings_and_evoformer.evoformer_num_block = 2
+    cfg.model.embeddings_and_evoformer.extra_msa_stack_num_block = 1
+
+    n_res = 16
+    seq = "ACDEFGHIKLMNPQRS"
+    seq_feats = af_pipeline.make_sequence_features(seq, "fallback_test", n_res)
+    msa_feats = af_pipeline.make_msa_features([
+        parsers.Msa(sequences=[seq], deletion_matrix=[[0] * n_res], descriptions=["q"])
+    ])
+    raw_feat = {**seq_feats, **msa_feats}
+
+    jax_runner = af_model.RunModel(cfg, subbatch_size=4, use_coreml=False)
+    proc_feat = jax_runner.process_features(raw_feat, random_seed=0)
+    jax_runner.init_params(proc_feat, random_seed=0)
+    ref_out = jax_runner.predict(proc_feat, random_seed=0)
+
+    work_dir = _test_coreml_work_dir("run_model_fallback")
+    cml_runner = af_model.RunModel(
+        cfg,
+        params=jax_runner.params,
+        subbatch_size=16,
+        use_coreml=True,
+        coreml_precision="fp32",
+        coreml_compute_units="CPU_ONLY",
+        coreml_work_dir=str(work_dir),
+    )
+    self.addCleanup(cml_runner.close)
+
+    def _boom(*args, **kwargs):
+      raise RuntimeError("injected Core ML pure_callback failure")
+
+    original_call = cml_runner._coreml_runtime.run_evoformer_block_fused
+    # Populate the compiled executable, then fail from that same callback on
+    # repeated prediction. Recovery must not reuse stale dispatch decisions.
+    print('fallback regression: initial hybrid prediction', flush=True)
+    first_out = cml_runner.predict(proc_feat, random_seed=0)
+    before = dict(cml_runner._coreml_runtime.call_counts)
+    cml_runner._coreml_runtime.run_evoformer_block_fused = _boom
+    print('fallback regression: injecting callback failure', flush=True)
+    fallback_out = cml_runner.predict(proc_feat, random_seed=0)
+
+    self.assertEqual(
+        cml_runner._coreml_runtime.fallback_counts.get("predict_runtime_fallback", 0),
+        1,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fallback_out["plddt"]),
+        np.asarray(ref_out["plddt"]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fallback_out["structure_module"]["final_atom_positions"]),
+        np.asarray(ref_out["structure_module"]["final_atom_positions"]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    cml_runner._coreml_runtime.run_evoformer_block_fused = original_call
+    for _ in range(2):
+      print('fallback regression: recovered hybrid prediction', flush=True)
+      recovered = cml_runner.predict(proc_feat, random_seed=0)
+      np.testing.assert_allclose(recovered['plddt'], first_out['plddt'], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(
+          recovered['structure_module']['final_atom_positions'],
+          first_out['structure_module']['final_atom_positions'], rtol=1e-5, atol=1e-5)
+    self.assertEqual(cml_runner._coreml_runtime.fallback_counts['predict_runtime_fallback'], 1)
+    self.assertGreater(sum(cml_runner._coreml_runtime.call_counts.values()), sum(before.values()))
+    # A new feature shape forces JAX retracing while using the same weights.
+    cml_runner.config.data.eval.max_msa_clusters = 6
+    retraced_feat = cml_runner.process_features(raw_feat, random_seed=0)
+    print('fallback regression: changed-shape hybrid prediction', flush=True)
+    retraced = cml_runner.predict(retraced_feat, random_seed=0)
+    print('fallback regression: changed-shape JAX reference', flush=True)
+    jax_retraced = jax_runner.predict(retraced_feat, random_seed=0)
+    np.testing.assert_allclose(retraced['plddt'], jax_retraced['plddt'], rtol=1e-3, atol=1e-2)
+    np.testing.assert_allclose(
+        retraced['structure_module']['final_atom_positions'],
+        jax_retraced['structure_module']['final_atom_positions'], rtol=1e-3, atol=1e-2)
+    self.assertEqual(cml_runner._coreml_runtime.fallback_counts['predict_runtime_fallback'], 1)
+    cml_runner.close()
+
+  def test_run_model_template_enabled_coreml_parity(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML template parity test requires macOS.")
+
+    from alphafold.data import parsers
+    from alphafold.data import pipeline as af_pipeline
+
+    cfg = af_config.model_config("model_1")
+    cfg.data.common.num_recycle = 0
+    cfg.model.num_recycle = 0
+    cfg.data.eval.max_msa_clusters = 8
+    cfg.data.common.max_extra_msa = 8
+    cfg.model.embeddings_and_evoformer.evoformer_num_block = 2
+    cfg.model.embeddings_and_evoformer.extra_msa_stack_num_block = 1
+
+    n_res = 16
+    n_templ = 2
+    seq = "ACDEFGHIKLMNPQRS"
+    seq_feats = af_pipeline.make_sequence_features(seq, "template_test", n_res)
+    msa_feats = af_pipeline.make_msa_features([
+        parsers.Msa(sequences=[seq], deletion_matrix=[[0] * n_res], descriptions=["q"])
+    ])
+    templ_feats = {
+        "template_aatype": np.zeros((n_templ, n_res, 22), dtype=np.float32),
+        "template_all_atom_masks": np.ones((n_templ, n_res, 37), dtype=np.float32),
+        "template_all_atom_positions": np.zeros((n_templ, n_res, 37, 3), dtype=np.float32),
+        "template_domain_names": np.array([b"t0", b"t1"], dtype=object),
+        "template_sequence": np.array([seq.encode(), seq.encode()], dtype=object),
+        "template_sum_probs": np.array([[1.0], [0.5]], dtype=np.float32),
+    }
+    templ_feats["template_aatype"][:, :, 0] = 1.0
+    raw_feat = {**seq_feats, **msa_feats, **templ_feats}
+
+    jax_runner = af_model.RunModel(cfg, subbatch_size=4, use_coreml=False)
+    proc_feat = jax_runner.process_features(raw_feat, random_seed=0)
+    jax_runner.init_params(proc_feat, random_seed=0)
+
+    rng = np.random.default_rng(314)
+    mut_params = hk.data_structures.to_mutable_dict(jax_runner.params)
+    for k, sub in mut_params.items():
+      if any(tag in k for tag in ("transition2", "output_projection", "transition_2")) and "weights" in sub:
+        mut_params[k]["weights"] = jnp.asarray(
+            rng.standard_normal(sub["weights"].shape).astype(np.float32) * 0.02
+        )
+    shared_params = hk.data_structures.to_immutable_dict(mut_params)
+    jax_runner.params = shared_params
+    ref_out = jax_runner.predict(proc_feat, random_seed=0)
+
+    work_dir = _test_coreml_work_dir("run_model_template_fused")
+    cml_runner = af_model.RunModel(
+        cfg,
+        params=shared_params,
+        subbatch_size=16,
+        use_coreml=True,
+        coreml_precision="fp32",
+        coreml_compute_units="CPU_ONLY",
+        coreml_work_dir=str(work_dir),
+    )
+    self.addCleanup(cml_runner.close)
+    cml_out = cml_runner.predict(proc_feat, random_seed=0)
+
+    rt = cml_runner._coreml_runtime
+    self.assertIsNotNone(rt)
+    expected_num_seq = int(proc_feat["msa_feat"].shape[-3]) + int(
+        proc_feat["template_aatype"].shape[-2]
+    )
+    self.assertEqual(rt.compile_stats.get("num_seq"), expected_num_seq)
+    self.assertGreater(
+        rt.call_counts.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/fused_block", 0),
+        0,
+    )
+    self.assertGreater(
+        rt.call_counts.get("alphafold/alphafold_iteration/evoformer/extra_msa_stack/fused_extra_block", 0),
+        0,
+    )
+    # Verify shape-mismatch guard rejects mismatched shapes cleanly.
+    self.assertFalse(
+        rt.has_fused_evoformer_block(
+            "alphafold/alphafold_iteration/evoformer/evoformer_iteration",
+            msa_shape=(999, n_res, 256),
+            pair_shape=(n_res, n_res, 128),
+        )
+    )
+    np.testing.assert_allclose(
+        np.asarray(cml_out["plddt"]),
+        np.asarray(ref_out["plddt"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(cml_out["structure_module"]["final_atom_positions"]),
+        np.asarray(ref_out["structure_module"]["final_atom_positions"]),
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    cml_runner.close()
+
+  def test_extra_msa_stack_coreml_parity_and_gpu_compute_plan(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML extra_msa_stack test requires macOS.")
+
+    cfg = af_config.model_config("model_3")
+    gc = cfg.model.global_config
+    evo_cfg = cfg.model.embeddings_and_evoformer.evoformer
+    rng = np.random.default_rng(2027)
+    key = jax.random.PRNGKey(7)
+
+    # Non-divisible S_extra=20 (chunk_seq=8) and N_res=16 (chunk_res=6) to test chunking + padding.
+    s_extra, n_res, c_m, c_z = 20, 16, 64, 128
+    msa_np = rng.standard_normal((s_extra, n_res, c_m)).astype(np.float32) * 0.5
+    msa_mask_np = np.ones((s_extra, n_res), dtype=np.float32)
+    msa_mask_np[-3:, :] = 0.0
+    # An entirely masked residue column exercises GlobalAttention's uniform
+    # all-masked softmax. Masked rows still carry nonzero activations and biases.
+    msa_mask_np[:, -1] = 0.0
+    pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32) * 0.5
+    pair_mask_np = np.ones((n_res, n_res), dtype=np.float32)
+
+    prefix = "alphafold/alphafold_iteration/evoformer/extra_msa_stack"
+
+    def _extra_block(msa, msa_m, pair, pair_m):
+      mod = modules.EvoformerIteration(evo_cfg, gc, is_extra_msa=True, name="extra_msa_stack")
+      return mod(
+          activations={"msa": msa, "pair": pair},
+          masks={"msa": msa_m, "pair": pair_m},
+          is_training=False,
+      )
+
+    fn = hk.transform(_extra_block)
+    raw_params = fn.init(
+        key,
+        jnp.asarray(msa_np),
+        jnp.asarray(msa_mask_np),
+        jnp.asarray(pair_np),
+        jnp.asarray(pair_mask_np),
+    )
+    mut = hk.data_structures.to_mutable_dict(raw_params)
+    for k, sub in mut.items():
+      for p_name in ("weights", "output_w"):
+        if p_name in sub and np.all(np.asarray(sub[p_name]) == 0):
+          mut[k][p_name] = jnp.asarray(
+              rng.standard_normal(sub[p_name].shape).astype(np.float32) * 0.05
+          )
+    block_params = hk.data_structures.to_immutable_dict(mut)
+    ref_out = fn.apply(
+        block_params,
+        key,
+        jnp.asarray(msa_np),
+        jnp.asarray(msa_mask_np),
+        jnp.asarray(pair_np),
+        jnp.asarray(pair_mask_np),
+    )
+
+    # Stack params along axis 0 to match layer_stack Haiku layout.
+    stacked_params = {}
+    for k, sub in block_params.items():
+      full_k = f"alphafold/alphafold_iteration/evoformer/{k}"
+      stacked_params[full_k] = {
+          pn: np.asarray(pv)[None, ...] for pn, pv in sub.items()
+      }
+      # Also populate evoformer_iteration keys so prepare() can compile the shared pair model.
+      evo_k = full_k.replace("/extra_msa_stack", "/evoformer_iteration")
+      stacked_params[evo_k] = {
+          pn: np.asarray(pv)[None, ...] for pn, pv in sub.items()
+      }
+
+    work_dir = _test_coreml_work_dir("extra_msa_parity_fp32")
+    rt_fp32 = macos_coreml.CoreMLHybridRuntime(
+        precision="fp32",
+        compute_units="CPU_ONLY",
+        enabled_subgraphs=("extra_msa_block_fused",),
+        work_dir=work_dir,
+        inspect_first_layer_plan=False,
+    )
+    self.addCleanup(rt_fp32.close)
+    rt_fp32.prepare(
+        stacked_params,
+        num_res=n_res,
+        num_seq=0,
+        num_extra_seq=s_extra,
+        num_evoformer_blocks=1,
+        extra_msa_chunk_seq=8,
+        extra_msa_chunk_res=6,
+    )
+    self.assertTrue(
+        rt_fp32.has_fused_extra_msa_block(
+            prefix, msa_shape=msa_np.shape, pair_shape=pair_np.shape
+        )
+    )
+    out_msa, out_pair = rt_fp32.run_extra_msa_block_fused(
+        prefix, 0, msa_np, msa_mask_np, pair_np, pair_mask_np
+    )
+    # Masked representations matter for all-masked attention and must agree too.
+    np.testing.assert_allclose(
+        out_msa, np.asarray(ref_out["msa"]), rtol=1e-3, atol=1e-4
+    )
+    np.testing.assert_allclose(out_pair, np.asarray(ref_out["pair"]), rtol=1e-3, atol=1e-4)
+    rt_fp32.close()
+
+    # Verify MLComputePlan GPU placement under fp16 + CPU_AND_GPU at realistic workload dimensions.
+    work_dir_gpu = _test_coreml_work_dir("extra_msa_plan_gpu")
+    rt_gpu = macos_coreml.CoreMLHybridRuntime(
+        precision="fp16",
+        compute_units="CPU_AND_GPU",
+        enabled_subgraphs=("extra_msa_block_fused",),
+        work_dir=work_dir_gpu,
+        inspect_first_layer_plan=True,
+    )
+    self.addCleanup(rt_gpu.close)
+    rt_gpu.prepare(
+        stacked_params,
+        num_res=128,
+        num_seq=0,
+        num_extra_seq=512,
+        num_evoformer_blocks=1,
+        extra_msa_chunk_seq=256,
+        extra_msa_chunk_res=64,
+    )
+    for plan_key in (
+        "extra_msa_row_attn_fused",
+        "extra_msa_col_global_attn_fused",
+        "extra_msa_trans_opm_fused",
+    ):
+      self.assertIn(plan_key, rt_gpu.compute_plans)
+      plan = rt_gpu.compute_plans[plan_key]
+      self.assertGreater(plan["total_ops"], 0)
+      self.assertIn("MLGPUComputeDevice", plan["device_op_counts"])
+    rt_gpu.close()
 
 
 if __name__ == "__main__":
