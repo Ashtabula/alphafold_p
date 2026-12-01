@@ -33,7 +33,9 @@ if __name__ == '__main__' and any(arg in (
   from alphafold.model.macos_coreml_stack_builder import enable_native_fp16_bridge
   if not os.environ.get('LOOP_BUILD_ROOT'):
     raise ValueError('Experimental bridge requires task-local LOOP_BUILD_ROOT')
-  enable_native_fp16_bridge(os.environ['LOOP_BUILD_ROOT'])
+  enable_native_fp16_bridge(os.environ['LOOP_BUILD_ROOT'], native_main=any(
+      arg in ('--coreml_experimental_native_main', '--coreml_experimental_native_main=true')
+      for arg in sys.argv[1:]))
 
 from absl import app
 from absl import flags
@@ -296,6 +298,9 @@ flags.DEFINE_boolean('coreml_experimental_ane_main_stack', False,
 flags.DEFINE_boolean('coreml_experimental_fp16_bridge', False,
                      'Explicitly load the hash-verified task-local experimental '
                      'fp16 binding before Core ML imports; missing binding uses fp32.')
+flags.DEFINE_boolean('coreml_experimental_native_main', False,
+                     'Rank 1 folded MSA two-slot native Main loop; requires '
+                     'experimental ANE Main stack and verified native bridge.')
 flags.DEFINE_enum(
     'coreml_compute_units',
     'CPU_AND_GPU',
@@ -801,6 +806,7 @@ def main(argv):
         coreml_compute_units=FLAGS.coreml_compute_units,
         coreml_compact_main_msa=FLAGS.coreml_compact_main_msa,
         coreml_experimental_ane_main_stack=FLAGS.coreml_experimental_ane_main_stack,
+        coreml_experimental_native_main=FLAGS.coreml_experimental_native_main,
     )
 
   for model_name in model_names:

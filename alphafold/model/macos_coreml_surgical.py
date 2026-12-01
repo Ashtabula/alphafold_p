@@ -10,11 +10,13 @@ class SurgicalMainStack:
   """
   stages=('row_col','msa','opm_pair')
 
-  def __init__(self,runtime,models,weight_names,*,dtype=np.float32,weight_dtype=np.float32,layers=48):
+  def __init__(self,runtime,models,weight_names,*,dtype=np.float32,weight_dtype=np.float32,layers=48,native_runner=None):
     self.runtime=runtime;self.models=models;self.weight_names=weight_names
     self.dtype=dtype;self.layers=layers;self.original=runtime.run_evoformer_block_fused
     self.calls=0;self.executed_layers=0;self.fallbacks=[];self.disabled=False
     self.weights={}
+    self.native_runner=native_runner
+    self.native_timings=[]
     for path,index in runtime._msa_opm_weights:
       if (path,index) not in runtime._pair_weights:continue
       merged={**runtime._msa_opm_weights[(path,index)],**runtime._pair_weights[(path,index)]}
@@ -60,14 +62,25 @@ class SurgicalMainStack:
         native=lambda a:np.require(a,dtype=self.dtype,requirements=['C','W'])
         feed=dict(msa_act=native(m[kept]),msa_mask=np.require(mask[kept],requirements=['C','W']),
             pair_act=np.array(z,dtype=self.dtype,order='C',copy=True),pair_mask=np.require(pmask,requirements=['C','W']))
-        for i in range(self.layers):
-          for stage in self.stages:
-            values=dict(self.weights[(path,i)][stage])
-            values.update((k,v) for k,v in feed.items() if k in self.weight_names[stage])
-            out=self.models[stage].predict(values)['out']
-            if out.dtype!=self.dtype:
-              raise ValueError('Invalid native stack output contract')
-            feed['pair_act' if stage=='opm_pair' else 'msa_act']=out
+        if self.native_runner is not None:
+          if getattr(self,'native_parameter_path',path)!=path:
+            raise ValueError('Native stack parameter path mismatch')
+          out=self.native_runner.predict(feed)
+          self.native_timings.append({k:out[k] for k in ('native_wall_s','stage_s','backing_matches') if k in out})
+          for key,name in [('msa_act','msa_out'),('pair_act','pair_out')]:
+            value=out[name]
+            if value.dtype!=self.dtype or value.shape!=feed[key].shape:
+              raise ValueError('Invalid native loop output contract')
+            feed[key]=value
+        else:
+          for i in range(self.layers):
+            for stage in self.stages:
+              values=dict(self.weights[(path,i)][stage])
+              values.update((k,v) for k,v in feed.items() if k in self.weight_names[stage])
+              out=self.models[stage].predict(values)['out']
+              if out.dtype!=self.dtype:
+                raise ValueError('Invalid native stack output contract')
+              feed['pair_act' if stage=='opm_pair' else 'msa_act']=out
         self.calls+=1;self.executed_layers+=self.layers
         result=np.ascontiguousarray(feed['msa_act'][inverse],dtype=m.dtype),np.ascontiguousarray(feed['pair_act'],dtype=z.dtype)
         if getattr(self,'capture',False):self.last_arrays=result
@@ -86,6 +99,8 @@ class SurgicalMainStack:
   def report(self):
     return dict(calls=self.calls,executed_layers=self.executed_layers,fallbacks=self.fallbacks,
         disabled=self.disabled,io_dtype=str(np.dtype(self.dtype)),layers=self.layers,
+        native_loop=self.native_runner is not None,native_timings=self.native_timings,
+        backing_matches_total=sum(p.get('backing_matches',0) for p in self.native_timings),
         experimental_only=True,native_fallback_count='UNMEASURED',energy='UNMEASURED',
         actual_ane_utilization='UNMEASURED')
 

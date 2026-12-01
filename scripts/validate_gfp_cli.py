@@ -27,14 +27,15 @@ def main():
   parser.add_argument('--compact-main-msa', action='store_true')
   parser.add_argument('--experimental-ane-main-stack', action='store_true')
   parser.add_argument('--native-fp16-bridge', action='store_true')
+  parser.add_argument('--native-main', action='store_true')
   args = parser.parse_args()
   from scripts.parity_environment import configure
   configure()
   build = Path(os.environ['LOOP_BUILD_ROOT'])
   bridge = None
-  if args.native_fp16_bridge:
-    from scripts.fp16_bridge import enable
-    bridge = enable(build)
+  if args.native_fp16_bridge or args.native_main:
+    from alphafold.model.macos_coreml_stack_builder import enable_native_fp16_bridge
+    bridge = enable_native_fp16_bridge(build, native_main=args.native_main)
   for key, name in (('TMPDIR', 'tmp'), ('TMP', 'tmp'), ('TEMP', 'tmp'),
                     ('XDG_CACHE_HOME', 'cache'), ('MPLCONFIGDIR', 'matplotlib')):
     path = build / name
@@ -65,6 +66,8 @@ def main():
     argv.append('--coreml_compact_main_msa=true')
   if args.experimental_ane_main_stack:
     argv.append('--coreml_experimental_ane_main_stack=true')
+  if args.native_main:
+    argv.append('--coreml_experimental_native_main=true')
   report = dict(argv=argv, entrypoint_execution='runpy.run_path(run_alphafold.py, run_name=__main__)',
       experimental_bridge=bridge,
       msa_sha256=msa_hash,
@@ -159,6 +162,19 @@ def main():
       gates['three_on_demand_models'] = [s['stage'] for s in stages] == ['row_col','msa','opm_pair']
       if args.native_fp16_bridge:
         gates['verified_fp16_runtime_contract'] = preparation.get('verified_fp16_bridge') is True
+      if args.native_main:
+        from alphafold.model.macos_coreml_stack_builder import NATIVE_MAIN_BRIDGE_SHA256
+        gates['native_loop'] = stack.get('native_loop') is True
+        gates['four_native_calls'] = stack.get('calls') == 4
+        passes = stack.get('native_timings', [])
+        gates['576_backing_matches'] = (len(passes) == 4 and all(
+            p.get('backing_matches') == 144 and len(p.get('stage_s', [])) == 144 for p in passes))
+        gates['seven_msa_ops_prefer_ne'] = msa.get('typed_device_op_counts') == {'MLNeuralEngineComputeDevice': 7}
+        gates['rank1_bridge_exact'] = preparation.get('bridge', {}).get('sha256') == NATIVE_MAIN_BRIDGE_SHA256
+        gates['rank1_configuration'] = (preparation.get('msa_lowering') == 'folded' and
+            preparation.get('strip_unused_inputs') is True and preparation.get('optimization_hints') is True and
+            preparation.get('allowLowPrecisionAccumulationOnGPU') is False and
+            preparation.get('output_backings') == 'two-slot IOSurface')
     required = ['unrelaxed_model_3_ptm_pred_0.pdb', 'relaxed_model_3_ptm_pred_0.pdb',
         'ranked_0.pdb', 'ranking_debug.json', 'timings.json', 'relax_metrics.json',
         'confidence_model_3_ptm_pred_0.json', 'pae_model_3_ptm_pred_0.json',

@@ -1489,6 +1489,7 @@ class CoreMLHybridRuntime:
       inspect_first_layer_plan: bool = True,
       compact_main_msa: bool = False,
       experimental_ane_main_stack: bool = False,
+      experimental_native_main: bool = False,
   ):
     self.precision_name = precision
     self.compute_units_name = compute_units
@@ -1502,6 +1503,9 @@ class CoreMLHybridRuntime:
     if experimental_ane_main_stack and compute_units != 'CPU_AND_GPU':
       raise ValueError('Experimental ANE Main stack requires the GPU base runtime')
     self.experimental_ane_main_stack = bool(experimental_ane_main_stack)
+    if experimental_native_main and not experimental_ane_main_stack:
+      raise ValueError('Native Main requires experimental ANE Main stack')
+    self.experimental_native_main = bool(experimental_native_main)
     self.surgical_main_stack = None
     self.compaction_counts = {}
     self._compact_msa_models = {}
@@ -1567,7 +1571,7 @@ class CoreMLHybridRuntime:
         num_evoformer_blocks, extra_msa_chunk_seq, extra_msa_chunk_res,
         tuple(self.enabled_subgraphs), self.compute_precision, self.compute_units,
         self.inspect_first_layer_plan, str(self.work_dir),
-        self.experimental_ane_main_stack, templates_enabled,
+        self.experimental_ane_main_stack, self.experimental_native_main, templates_enabled,
     )
     if self._preparation_key == preparation_key:
       return self.compile_stats

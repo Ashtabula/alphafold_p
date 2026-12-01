@@ -19,6 +19,7 @@ def test_runmodel_default_and_required_flags(tmp_path):
   cfg = config.model_config('model_3_ptm')
   runner = model.RunModel(cfg, use_coreml=True, coreml_work_dir=str(tmp_path))
   assert not runner._coreml_runtime.experimental_ane_main_stack
+  assert not runner._coreml_runtime.experimental_native_main
   assert runner._coreml_runtime.surgical_main_stack is None
   for use, compact in [(False, False), (False, True), (True, False)]:
     with pytest.raises(ValueError, match='requires'):
@@ -98,6 +99,7 @@ def test_cli_flags_default_off():
   import run_alphafold
   assert run_alphafold.FLAGS['coreml_experimental_ane_main_stack'].default is False
   assert run_alphafold.FLAGS['coreml_experimental_fp16_bridge'].default is False
+  assert run_alphafold.FLAGS['coreml_experimental_native_main'].default is False
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -110,6 +112,7 @@ def test_cli_flag_reaches_runmodel(tmp_path, enabled):
       model_preset='monomer_ptm', models_to_run=['model_3_ptm'],
       use_coreml=True, coreml_compact_main_msa=True,
       coreml_experimental_ane_main_stack=enabled, use_gpu_relax=False,
+      coreml_experimental_native_main=enabled,
       sequential_model_loading=False, random_seed=42):
     cli.FLAGS.mark_as_parsed()
     with mock.patch.object(cli.data, 'get_model_haiku_params', return_value={}), \
@@ -118,5 +121,6 @@ def test_cli_flag_reaches_runmodel(tmp_path, enabled):
          mock.patch.object(cli, 'predict_structure'):
       cli.main(['run_alphafold.py'])
     assert runmodel.call_args.kwargs['coreml_experimental_ane_main_stack'] is enabled
+    assert runmodel.call_args.kwargs['coreml_experimental_native_main'] is enabled
     assert runmodel.call_args.kwargs['coreml_compact_main_msa'] is True
     assert not runmodel.call_args.args[0].model.embeddings_and_evoformer.template.enabled

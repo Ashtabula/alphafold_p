@@ -95,7 +95,8 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
 def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col_chunk=None,
                 runtime_weights=False,extra=False,precision=ct.precision.FLOAT16,
                 io_dtype=np.float32, weight_dtype=np.float32, pair_io_dtype=None,
-                compute_units=ct.ComputeUnit.CPU_AND_GPU):
+                compute_units=ct.ComputeUnit.CPU_AND_GPU, strip_unused_inputs=False,
+                msa_lowering='manual'):
   if io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported I/O dtype')
   pair_io_dtype=io_dtype if pair_io_dtype is None else pair_io_dtype
   if pair_io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported Pair I/O dtype')
@@ -112,6 +113,16 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
       pair_mask=mb.placeholder(shape=(num_res,num_res)))
   for key,shape,dtype in [('msa_act',(num_seq,num_res,C),io_dtype),('pair_act',(num_res,num_res,Z),pair_io_dtype)]:
     if dtype==np.float16:inputs[key]=mb.placeholder(shape=shape,dtype=types.fp16)
+  if strip_unused_inputs:
+    if backend!='hwc' or stage not in ('msa','row_col','opm_pair'):
+      raise ValueError('Stripped inputs require HWC Main3 stages')
+    for key in (('msa_mask','pair_act','pair_mask') if stage=='msa' else
+                ('pair_mask',) if stage=='row_col' else ()):
+      del inputs[key]
+  if msa_lowering not in ('manual','native','folded','folded_2d','folded_transpose'):
+    raise ValueError('Unsupported MSA lowering')
+  if msa_lowering!='manual' and (backend!='hwc' or stage!='msa'):
+    raise ValueError('MSA lowering requires HWC msa')
   if backend=='nchw':
     # flat_weights uses op_o_w/op_o_b; HWC production uses op_ow/op_ob.
     mw=dict(mw);mw['op_o_w']=mw.pop('op_ow');mw['op_o_b']=mw.pop('op_ob')
@@ -124,18 +135,30 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
         opm_pair=('op_','tmo_','tmi_','tas_','tae_','pt_'),
         opm_tri=('op_','tmo_','tmi_','tas_','tae_'))[stage]
     for k,v in {**mw,**pw}.items():
+      if msa_lowering.startswith('folded') and k in ('mt_ln_s','mt_ln_b'):continue
       if k.startswith(tags):inputs[k]=mb.placeholder(shape=v.shape,dtype=types.fp16 if weight_dtype==np.float16 else types.fp32)
   program=Program()
   with Function(inputs,opset_version=ct.target.macOS15) as f:
-    m,mask,z,pmask=[f.inputs[k] for k in ('msa_act','msa_mask','pair_act','pair_mask')]
+    m,mask,z,pmask=[f.inputs.get(k) for k in ('msa_act','msa_mask','pair_act','pair_mask')]
     if io_dtype==np.float16:m=mb.cast(x=m,dtype='fp32')
-    if pair_io_dtype==np.float16:z=mb.cast(x=z,dtype='fp32')
+    if pair_io_dtype==np.float16 and z is not None:z=mb.cast(x=z,dtype='fp32')
     if runtime_weights:
       weight_input=lambda k,v: mb.cast(x=f.inputs[k],dtype='fp32') if k in f.inputs and weight_dtype==np.float16 else f.inputs[k] if k in f.inputs else v
       mw={k:weight_input(k,v) for k,v in mw.items()}
       pw={k:weight_input(k,v) for k,v in pw.items()}
     if backend=='hwc':
-      if stage in ('opm_pair','opm_tri'):
+      if stage=='msa' and msa_lowering!='manual':
+        a=mb.layer_norm(x=m,axes=[-1],epsilon=np.float32(1e-5))
+        if msa_lowering=='native':
+          a=mb.add(x=mb.mul(x=a,y=mw['mt_ln_s']),y=mw['mt_ln_b'])
+        # Folded variants expect staged W'=diag(scale)W, b'=offset W+b.
+        if msa_lowering=='folded_2d':a=mb.reshape(x=a,shape=[num_seq*num_res,C])
+        w=mw['mt_t1_w']
+        if msa_lowering=='folded_transpose':w=mb.transpose(x=w,perm=[1,0])
+        a=mb.relu(x=mb.add(x=mb.matmul(x=a,y=w,transpose_y=msa_lowering=='folded_transpose'),y=mw['mt_t1_b']))
+        if msa_lowering=='folded_2d':a=mb.reshape(x=a,shape=[num_seq,num_res,-1])
+        out=[mb.add(x=m,y=cm._mil_linear_param(a,mw['mt_t2_w'],mw['mt_t2_b']))]
+      elif stage in ('opm_pair','opm_tri'):
         for sub in ('opm','tri_mul','tri_attn')+ (('pt',) if stage=='opm_pair' else ()):
           z=emit_hwc(m,mask,z,pmask,(mw,pw),sub)
         out=[z]

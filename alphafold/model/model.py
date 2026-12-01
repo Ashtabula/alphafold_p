@@ -95,8 +95,11 @@ class RunModel:
       coreml_work_dir: Optional[str] = None,
       coreml_compact_main_msa: bool = False,
       coreml_experimental_ane_main_stack: bool = False,
+      coreml_experimental_native_main: bool = False,
   ):
     self.config = copy.deepcopy(config)
+    if coreml_experimental_native_main and not coreml_experimental_ane_main_stack:
+      raise ValueError('Native Main requires experimental ANE Main stack')
     if coreml_experimental_ane_main_stack and not (use_coreml and coreml_compact_main_msa):
       raise ValueError('Experimental ANE Main stack requires use_coreml and coreml_compact_main_msa')
     if subbatch_size is not None:
@@ -119,6 +122,7 @@ class RunModel:
             work_dir=coreml_work_dir,
             compact_main_msa=coreml_compact_main_msa,
             experimental_ane_main_stack=coreml_experimental_ane_main_stack,
+            experimental_native_main=coreml_experimental_native_main,
         )
       else:
         logging.warning(
