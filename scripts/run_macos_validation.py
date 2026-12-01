@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -24,10 +25,14 @@ def write_json(path, value):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--preflight', action='store_true')
+  parser.add_argument('--retained-environment', action='store_true')
   parser.add_argument('--summarize', action='store_true')
   parser.add_argument('--label', default='targeted')
   parser.add_argument('tests', nargs='*')
   args = parser.parse_args()
+  if args.retained_environment:
+    from parity_environment import configure
+    configure()
   RUNTIME.mkdir(parents=True, exist_ok=True)
   build = Path(os.environ.get('LOOP_BUILD_ROOT', RUNTIME / 'build'))
   if not args.preflight and not args.summarize:
@@ -131,8 +136,8 @@ def main():
         storage_before=before, storage_after=storage(),
         source_sha256=source_before,
         tmpdir=os.environ['TMPDIR'],
-        coreml_binding_sha256=hashlib.sha256((Path(sys.prefix) /
-            'lib/python3.12/site-packages/coremltools/libcoremlpython.so').read_bytes()).hexdigest(),
+        coreml_binding_sha256=hashlib.sha256((Path(importlib.util.find_spec('coremltools').origin).parent /
+            'libcoremlpython.so').read_bytes()).hexdigest(),
         engineering_acceptance='NOT_VERIFIED'))
     xml_path = RUNTIME / (args.label + '.xml')
     cases = ET.parse(xml_path).findall('.//testcase') if xml_path.exists() else []
@@ -144,6 +149,12 @@ def main():
             for case in cases),
         'source_unchanged_during_tests': source_before == source_hashes(),
     }
+    origins={name:module.__file__ for name,module in sys.modules.items()
+        if (name.startswith(('alphafold.','scripts.')) or name=='run_alphafold')
+        and getattr(module,'__file__',None)}
+    gates['project_imports_from_current_checkout']=bool(origins) and all(
+        Path(path).resolve().is_relative_to(ROOT.resolve()) for path in origins.values())
+    write_json(RUNTIME/(args.label+'-origins.json'),origins)
     write_json(RUNTIME / (args.label + '-gate.json'), dict(
         status='PASS' if all(gates.values()) else 'FAIL', gates=gates,
         tests=len(cases), skipped=sum(case.find('skipped') is not None for case in cases),
