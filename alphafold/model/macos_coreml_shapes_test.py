@@ -83,7 +83,10 @@ def test_cache_identity_separates_weights_precision_dtype_bridge_and_lowering():
   keys.add(identity_digest(identity()))
   rt.compute_precision='fp32';keys.add(identity_digest(identity()))
   rt.main_stack_backings=False;keys.add(identity_digest(identity()))
-  assert len(keys)==7
+  rt.main_stack_tri_attn_tile=5;keys.add(identity_digest(identity()))
+  rt.main_stack_opm_tile=4;keys.add(identity_digest(identity()))
+  rt.main_stack_row_attn_tile=3;keys.add(identity_digest(identity()))
+  assert len(keys)==10
 
 
 def test_source_allocation_admission_no_residue_cutoff():
@@ -316,6 +319,24 @@ def test_native_live_memory_fallback(monkeypatch):
   assert mem['source']=='vm_stat+hw.memsize'
   monkeypatch.setattr(resources.subprocess,'run',lambda *a,**kw:(_ for _ in ()).throw(OSError('unavailable')))
   with pytest.raises(resources.CoreMLResourceError):resources.live_memory()
+
+
+def test_live_memory_missing_psutil_falls_back_to_macos_native(monkeypatch):
+  import builtins, sys
+  from alphafold.model import macos_coreml_resources as resources
+  if sys.platform != 'darwin':
+    pytest.skip('macOS native vm_stat+hw.memsize fallback requires Darwin')
+  real_import=builtins.__import__
+  def fake_import(name,*args,**kwargs):
+    if name=='psutil':
+      raise ModuleNotFoundError("No module named 'psutil'")
+    return real_import(name,*args,**kwargs)
+  monkeypatch.setattr(builtins,'__import__',fake_import)
+  monkeypatch.delitem(sys.modules,'psutil',raising=False)
+  info=resources.live_memory()
+  assert info['source']=='vm_stat+hw.memsize'
+  assert 0 <= info['available'] <= info['total'] and info['total'] > 0
+  assert 'ModuleNotFoundError' in info['psutil_error']
 
 
 def test_native_error_does_not_alias_any_input_and_replays_original_entry():
