@@ -23,14 +23,14 @@ def live_memory():
   This matches psutil's macOS available definition. Retain raw native output
   and query errors so the conservative fallback is independently inspectable.
   """
-  import psutil
   try:
+    import psutil
     result = psutil.virtual_memory()._asdict()
     if 0 <= result['available'] <= result['total'] and result['total'] > 0:
       return dict(result, source='psutil', hardware=platform.machine(),
                   system=' '.join(platform.uname()))
     raise ValueError('invalid virtual_memory result')
-  except (RuntimeError, OSError, ValueError) as exc:
+  except (ImportError, RuntimeError, OSError, ValueError) as exc:
     if platform.system() != 'Darwin':
       raise CoreMLResourceError(dict(stage='memory_query', cause=repr(exc),
           required_bytes=None, available_bytes=None)) from exc

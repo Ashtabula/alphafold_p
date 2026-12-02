@@ -39,6 +39,8 @@ import numpy as np
 
 LAYER_NORM_EPS = 1e-5
 SOFTMAX_MASK_VALUE = -1e4  # Safe for fp16 and fp32 while zeroing masked probs.
+DEFAULT_ATTN_MASK_MAX_ELEMENTS = 64 * 1024 * 1024
+DEFAULT_OPM_OUTER_MAX_ELEMENTS = 64 * 1024 * 1024
 
 _ACTIVE_RUNTIME: contextvars.ContextVar[Optional["CoreMLHybridRuntime"]] = (
     contextvars.ContextVar("alphafold_macos_coreml_runtime", default=None)
@@ -85,6 +87,132 @@ def _mil_sdpa_with_all_masked_mean(query, key, value, attn_mask, key_mask):
   return mb.select(cond=has_keys, a=context, b=mean_value)
 
 
+def default_attention_tile_size(
+    batch: int,
+    num_heads: int,
+    seq_len: int,
+    *,
+    max_mask_elements: Optional[int] = None,
+) -> int:
+  """Select exact batch-axis tile size bounding [tile_b, H, L, L] mask broadcast."""
+  b, h, l = int(batch), int(num_heads), int(seq_len)
+  if min(b, h, l) < 1:
+    raise ValueError("Attention dimensions must be positive")
+  limit = int(DEFAULT_ATTN_MASK_MAX_ELEMENTS if max_mask_elements is None else max_mask_elements)
+  per_batch = h * l * l
+  if b * per_batch <= limit:
+    return b
+  return max(1, min(b, limit // per_batch))
+
+
+def default_opm_tile_size(
+    num_res: int,
+    c_outer: int,
+    *,
+    max_outer_elements: Optional[int] = None,
+) -> int:
+  """Select exact output-residue tile size bounding [tile_i, Co, N, Co] outer product."""
+  n, co = int(num_res), int(c_outer)
+  if min(n, co) < 1:
+    raise ValueError("OPM dimensions must be positive")
+  limit = int(DEFAULT_OPM_OUTER_MAX_ELEMENTS if max_outer_elements is None else max_outer_elements)
+  per_row = n * co * co
+  if n * per_row <= limit:
+    return n
+  return max(1, min(n, limit // per_row))
+
+
+def _mil_tiled_sdpa_with_all_masked_mean(
+    query,
+    key,
+    value,
+    m_bias,
+    nb_bias,
+    key_mask,
+    *,
+    tile_size: Optional[int] = None,
+):
+  """Exact SDPA with all-masked fallback, tiling batch axis when pair bias broadcasts.
+
+  Every key/value along L and the complete softmax domain are retained for every
+  batch slice. Only the independent batch axis B is sliced so [tile_b, H, L, L]
+  never materializes the full [B, H, L, L] broadcast mask at once.
+  """
+  b, h, l, d = (int(x) for x in query.shape)
+  tile = default_attention_tile_size(b, h, l) if tile_size is None else int(tile_size)
+  if tile < 1:
+    raise ValueError("Attention tile size must be positive")
+  if nb_bias is None or tile >= b:
+    attn_mask = m_bias if nb_bias is None else mb.add(x=m_bias, y=nb_bias)
+    return _mil_sdpa_with_all_masked_mean(query, key, value, attn_mask, key_mask)
+  tiles = []
+  for b0 in range(0, b, tile):
+    b1 = min(b0 + tile, b)
+    qt = mb.slice_by_index(x=query, begin=[b0, 0, 0, 0], end=[b1, h, l, d])
+    kt = mb.slice_by_index(x=key, begin=[b0, 0, 0, 0], end=[b1, h, l, d])
+    vt = mb.slice_by_index(x=value, begin=[b0, 0, 0, 0], end=[b1, h, l, d])
+    mt = mb.slice_by_index(x=m_bias, begin=[b0, 0, 0, 0], end=[b1, 1, 1, l])
+    kmt = mb.slice_by_index(x=key_mask, begin=[b0, 0, 0, 0], end=[b1, 1, 1, l])
+    am = mb.add(x=mt, y=nb_bias)
+    tiles.append(_mil_sdpa_with_all_masked_mean(qt, kt, vt, am, kmt))
+  return mb.concat(values=tiles, axis=0)
+
+
+def _selective_fp16_precision(compute_precision: Any) -> Any:
+  if compute_precision == ct.precision.FLOAT16:
+    return ct.transform.FP16ComputePrecision(
+        op_selector=lambda op: not op.name.startswith(("stable_triangle_", "stable_opm_"))
+    )
+  return compute_precision
+
+
+def _mil_tiled_opm_projection(
+    left,
+    right,
+    op_ow,
+    *,
+    tile_size: Optional[int] = None,
+):
+  """Exact OPM contraction and projection tiled over output residue axis i.
+
+  Contracts complete MSA axis S for every tile [i0:i1, N] and projects each
+  [ti, N, Co*Co] tile by op_ow into [ti, N, Cz] before concatenation, avoiding
+  materializing [N, Co, N, Co] or exceeding 32-bit element counts on long chains.
+  Caller adds output bias once, divides by denominator, and adds residual.
+  """
+  s, n, co = (int(x) for x in left.shape)
+  tile = default_opm_tile_size(n, co) if tile_size is None else int(tile_size)
+  if tile < 1:
+    raise ValueError("OPM tile size must be positive")
+  left_t = mb.transpose(x=left, perm=[1, 2, 0])  # [N, Co, S]
+  right_mat = mb.reshape(x=right, shape=[s, n * co])
+  if tile >= n:
+    left_mat = mb.reshape(x=left_t, shape=[n * co, s])
+    outer = mb.matmul(x=left_mat, y=right_mat, name="stable_opm_outer")
+    outer = mb.reshape(x=outer, shape=[n, co, n, co], name="stable_opm_reshape1")
+    outer = mb.reshape(
+        x=mb.transpose(x=outer, perm=[0, 2, 1, 3], name="stable_opm_transpose"),
+        shape=[n, n, co * co],
+        name="stable_opm_reshape2",
+    )
+    return mb.matmul(x=outer, y=op_ow, name="stable_opm_proj")
+  tiles = []
+  for idx, i0 in enumerate(range(0, n, tile)):
+    i1 = min(i0 + tile, n)
+    ti = i1 - i0
+    lt = mb.slice_by_index(x=left_t, begin=[i0, 0, 0], end=[i1, co, s])
+    lm = mb.reshape(x=lt, shape=[ti * co, s])
+    outer = mb.matmul(x=lm, y=right_mat, name=f"stable_opm_outer_{idx}")
+    outer = mb.reshape(x=outer, shape=[ti, co, n, co], name=f"stable_opm_reshape1_{idx}")
+    outer = mb.reshape(
+        x=mb.transpose(x=outer, perm=[0, 2, 1, 3], name=f"stable_opm_transpose_{idx}"),
+        shape=[ti, n, co * co],
+        name=f"stable_opm_reshape2_{idx}",
+    )
+    tiles.append(mb.matmul(x=outer, y=op_ow, name=f"stable_opm_proj_{idx}"))
+  return mb.concat(values=tiles, axis=0, name="stable_opm_concat")
+
+
 def build_parameterized_pair_stack_coreml(
     num_res: int,
     c_z: int = 128,
@@ -94,6 +222,7 @@ def build_parameterized_pair_stack_coreml(
     c_hidden_trans: int = 512,
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+    tri_attn_tile: Optional[int] = None,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for the 5-op Pair Stack.
 
@@ -124,12 +253,20 @@ def build_parameterized_pair_stack_coreml(
     if outgoing:
       l_c = mb.transpose(x=left, perm=[2, 0, 1])
       r_c = mb.transpose(x=right, perm=[2, 1, 0])
+      prefix = "stable_triangle_tmo"
     else:
       l_c = mb.transpose(x=right, perm=[2, 1, 0])
       r_c = mb.transpose(x=left, perm=[2, 0, 1])
-    prod = mb.matmul(x=l_c, y=r_c)
-    out = mb.transpose(x=prod, perm=[1, 2, 0])
-    out = _mil_layer_norm_last(out, cln_s, cln_b)
+      prefix = "stable_triangle_tmi"
+    prod = mb.matmul(x=l_c, y=r_c, name=prefix + "_product")
+    out = mb.transpose(x=prod, perm=[1, 2, 0], name=prefix + "_layout")
+    mean = mb.reduce_mean(x=out, axes=[-1], keep_dims=True, name=prefix + "_mean")
+    diff = mb.sub(x=out, y=mean, name=prefix + "_diff")
+    square = mb.mul(x=diff, y=diff, name=prefix + "_square")
+    var = mb.reduce_mean(x=square, axes=[-1], keep_dims=True, name=prefix + "_variance")
+    inv = mb.rsqrt(x=mb.add(x=var, y=np.float32(LAYER_NORM_EPS), name=prefix + "_epsilon"), name=prefix + "_rsqrt")
+    normed = mb.mul(x=diff, y=inv, name=prefix + "_normalized")
+    out = mb.add(x=mb.mul(x=normed, y=cln_s, name=prefix + "_scale"), y=cln_b, name=prefix + "_offset")
     out = _mil_linear_param(out, op_w, op_b)
     gate = mb.sigmoid(x=_mil_linear_param(input_act, gb_w, gb_b))
     return mb.add(x=pair_act, y=mb.mul(x=out, y=gate))
@@ -148,12 +285,12 @@ def build_parameterized_pair_stack_coreml(
         x=mb.mul(x=mb.sub(x=pm, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
         axes=[1, 2],
     )
-    attn_mask = mb.add(x=m_bias, y=nb_bias)
     q = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=q_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     k = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=k_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
     v = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=v_w), shape=[N, N, H, D]), perm=[0, 2, 1, 3])
-    weighted = _mil_sdpa_with_all_masked_mean(
-        q, k, v, attn_mask, mb.expand_dims(x=pm, axes=[1, 2]))
+    weighted = _mil_tiled_sdpa_with_all_masked_mean(
+        q, k, v, m_bias, nb_bias, mb.expand_dims(x=pm, axes=[1, 2]),
+        tile_size=tri_attn_tile)
     weighted = mb.reshape(x=mb.transpose(x=weighted, perm=[0, 2, 1, 3]), shape=[N, N, HD])
     gate = mb.sigmoid(x=_mil_linear_param(act, g_w, g_b))
     out = _mil_linear_param(mb.mul(x=weighted, y=gate), o_w, o_b)
@@ -245,11 +382,18 @@ def build_parameterized_pair_stack_coreml(
     z = _pair_trans(z, pt_ln_s, pt_ln_b, pt_t1_w, pt_t1_b, pt_t2_w, pt_t2_b)
     return mb.identity(x=z, name="out")
 
+  precision_arg = (
+      ct.transform.FP16ComputePrecision(
+          op_selector=lambda op: not op.name.startswith("stable_triangle_")
+      )
+      if compute_precision == ct.precision.FLOAT16
+      else compute_precision
+  )
   return ct.convert(
       prog,
       convert_to="mlprogram",
       minimum_deployment_target=ct.target.macOS15,
-      compute_precision=compute_precision,
+      compute_precision=precision_arg,
       compute_units=compute_units,
   )
 
@@ -265,6 +409,8 @@ def build_parameterized_msa_opm_coreml(
     c_outer: int = 32,
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+    row_attn_tile: Optional[int] = None,
+    opm_tile: Optional[int] = None,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for MSA Stack + OPM."""
   S = int(num_seq)
@@ -323,12 +469,12 @@ def build_parameterized_msa_opm_coreml(
         x=mb.mul(x=mb.sub(x=msa_mask, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
         axes=[1, 2],
     )
-    attn_mask_r = mb.add(x=m_bias, y=nb_bias)
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = _mil_sdpa_with_all_masked_mean(
-        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
+    wr = _mil_tiled_sdpa_with_all_masked_mean(
+        qr, kr, vr, m_bias, nb_bias, mb.expand_dims(x=msa_mask, axes=[1, 2]),
+        tile_size=row_attn_tile)
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -358,22 +504,17 @@ def build_parameterized_msa_opm_coreml(
     act_o = _mil_layer_norm_last(msa, op_ln_s, op_ln_b)
     left = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_lp_w, op_lp_b))
     right = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_rp_w, op_rp_b))
-    left_mat = mb.reshape(x=mb.transpose(x=left, perm=[1, 2, 0]), shape=[N * Co, S])
-    right_mat = mb.reshape(x=right, shape=[S, N * Co])
-    outer = mb.matmul(x=left_mat, y=right_mat)
-    outer = mb.reshape(x=outer, shape=[N, Co, N, Co])
-    outer = mb.reshape(x=mb.transpose(x=outer, perm=[0, 2, 1, 3]), shape=[N, N, Co * Co])
-    opm = _mil_linear_param(outer, op_ow, op_ob)
-    norm = mb.matmul(x=mb.transpose(x=msa_mask, perm=[1, 0]), y=msa_mask)
-    norm = mb.expand_dims(x=mb.add(x=norm, y=np.float32(1e-3)), axes=[-1])
-    pair_out = mb.add(x=pair_act, y=mb.real_div(x=opm, y=norm))
+    opm = mb.add(x=_mil_tiled_opm_projection(left, right, op_ow, tile_size=opm_tile), y=op_ob, name="stable_opm_bias")
+    norm = mb.matmul(x=mb.transpose(x=msa_mask, perm=[1, 0]), y=msa_mask, name="stable_opm_norm")
+    norm = mb.expand_dims(x=mb.add(x=norm, y=np.float32(1e-3), name="stable_opm_eps"), axes=[-1], name="stable_opm_norm3")
+    pair_out = mb.add(x=pair_act, y=mb.real_div(x=opm, y=norm, name="stable_opm_div"))
     return mb.identity(x=msa, name="msa_out"), mb.identity(x=pair_out, name="pair_out")
 
   return ct.convert(
       prog,
       convert_to="mlprogram",
       minimum_deployment_target=ct.target.macOS15,
-      compute_precision=compute_precision,
+      compute_precision=_selective_fp16_precision(compute_precision),
       compute_units=compute_units,
   )
 
@@ -507,6 +648,7 @@ def build_parameterized_extra_msa_row_attn_coreml(
     c_head: int = 8,
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+    row_attn_tile: Optional[int] = None,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for Extra-MSA Row Attention."""
   S = int(chunk_seq)
@@ -542,12 +684,12 @@ def build_parameterized_extra_msa_row_attn_coreml(
         x=mb.mul(x=mb.sub(x=msa_mask, y=np.float32(1.0)), y=np.float32(-SOFTMAX_MASK_VALUE)),
         axes=[1, 2],
     )
-    attn_mask_r = mb.add(x=m_bias, y=pair_bias)
     qr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_q_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     kr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_k_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
     vr = mb.transpose(x=mb.reshape(x=mb.matmul(x=act, y=mr_v_w), shape=[S, N, H, D]), perm=[0, 2, 1, 3])
-    wr = _mil_sdpa_with_all_masked_mean(
-        qr, kr, vr, attn_mask_r, mb.expand_dims(x=msa_mask, axes=[1, 2]))
+    wr = _mil_tiled_sdpa_with_all_masked_mean(
+        qr, kr, vr, m_bias, pair_bias, mb.expand_dims(x=msa_mask, axes=[1, 2]),
+        tile_size=row_attn_tile)
     wr = mb.reshape(x=mb.transpose(x=wr, perm=[0, 2, 1, 3]), shape=[S, N, HD])
     gr = mb.sigmoid(x=_mil_linear_param(act, mr_g_w, mr_g_b))
     msa_out = mb.add(x=msa_act, y=_mil_linear_param(mb.mul(x=wr, y=gr), mr_o_w, mr_o_b))
@@ -646,6 +788,7 @@ def build_parameterized_extra_msa_trans_opm_coreml(
     c_outer: int = 32,
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+    opm_tile: Optional[int] = None,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for Extra-MSA Transition + partial OPM."""
   S = int(chunk_seq)
@@ -687,19 +830,14 @@ def build_parameterized_extra_msa_trans_opm_coreml(
     act_o = _mil_layer_norm_last(msa, op_ln_s, op_ln_b)
     left = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_lp_w, op_lp_b))
     right = mb.mul(x=mask_3d, y=_mil_linear_param(act_o, op_rp_w, op_rp_b))
-    left_mat = mb.reshape(x=mb.transpose(x=left, perm=[1, 2, 0]), shape=[N * Co, S])
-    right_mat = mb.reshape(x=right, shape=[S, N * Co])
-    outer = mb.matmul(x=left_mat, y=right_mat)
-    outer = mb.reshape(x=outer, shape=[N, Co, N, Co])
-    outer = mb.reshape(x=mb.transpose(x=outer, perm=[0, 2, 1, 3]), shape=[N, N, Co * Co])
-    opm_partial = mb.matmul(x=outer, y=op_ow)
+    opm_partial = _mil_tiled_opm_projection(left, right, op_ow, tile_size=opm_tile)
     return mb.identity(x=msa, name="msa_out"), mb.identity(x=opm_partial, name="opm_partial")
 
   return ct.convert(
       prog,
       convert_to="mlprogram",
       minimum_deployment_target=ct.target.macOS15,
-      compute_precision=compute_precision,
+      compute_precision=_selective_fp16_precision(compute_precision),
       compute_units=compute_units,
   )
 
@@ -1536,7 +1674,20 @@ class CoreMLHybridRuntime:
     self.compile_stats: Dict[str, Any] = {}
     self.call_counts: Dict[str, int] = {}
     self.fallback_counts: Dict[str, int] = {}
+    self.stage_timings: Dict[str, Any] = {}
+    self.progress_hook: Optional[Any] = None
     self.last_runtime_error: Optional[BaseException] = None
+
+  def _emit_progress(self, event: str, **fields: Any) -> None:
+    hook = self.progress_hook
+    if hook is not None:
+      try:
+        hook(event, **fields)
+      except Exception:
+        pass
+
+  def _add_timing(self, key: str, seconds: float) -> None:
+    self.stage_timings[key] = float(self.stage_timings.get(key, 0.0)) + float(seconds)
 
   def prepare(
       self,
@@ -1646,6 +1797,8 @@ class CoreMLHybridRuntime:
         ta_qw = l0[f"{evoformer_prefix}/triangle_attention_starting_node/attention"]["query_w"]
         ta_heads, ta_dim = int(ta_qw.shape[1]), int(ta_qw.shape[2])
 
+        self._emit_progress("compile_start", subgraph="evoformer_pair_stack_fused", shape=[num_res, num_res, c_z])
+        t_stage = time.perf_counter()
         self._fused_pair_model = build_parameterized_pair_stack_coreml(
             num_res=num_res,
             c_z=c_z,
@@ -1656,6 +1809,8 @@ class CoreMLHybridRuntime:
             compute_precision=self.compute_precision,
             compute_units=self.compute_units,
         )
+        self._add_timing("compile_fused_pair_s", time.perf_counter() - t_stage)
+        self._emit_progress("compile_done", subgraph="evoformer_pair_stack_fused", elapsed_s=time.perf_counter() - t_stage)
         self._fused_pair_shape = (num_res, num_res, c_z)
         compiled_count += 1
         if self.inspect_first_layer_plan:
@@ -1693,6 +1848,8 @@ class CoreMLHybridRuntime:
         c_trans = int(l0[f"{evoformer_prefix}/msa_transition/transition1"]["weights"].shape[-1])
         c_outer = int(l0[f"{evoformer_prefix}/outer_product_mean"]["output_w"].shape[0])
 
+        self._emit_progress("compile_start", subgraph="evoformer_msa_opm_fused", shape=[num_seq, num_res, c_m, c_z])
+        t_stage = time.perf_counter()
         self._fused_msa_opm_model = build_parameterized_msa_opm_coreml(
             num_seq=num_seq,
             num_res=num_res,
@@ -1705,6 +1862,8 @@ class CoreMLHybridRuntime:
             compute_precision=self.compute_precision,
             compute_units=self.compute_units,
         )
+        self._add_timing("compile_fused_msa_opm_s", time.perf_counter() - t_stage)
+        self._emit_progress("compile_done", subgraph="evoformer_msa_opm_fused", elapsed_s=time.perf_counter() - t_stage)
         self._fused_msa_shape = (num_seq, num_res, c_m)
         self._msa_model_options = dict(num_res=num_res, c_m=c_m, c_z=c_z,
             num_head=num_head, c_head=c_head, c_trans=c_trans, c_outer=c_outer,
@@ -1755,6 +1914,8 @@ class CoreMLHybridRuntime:
         chunk_s = min(int(num_extra_seq), max(1, int(extra_msa_chunk_seq)))
         chunk_r = min(int(num_res), max(1, int(extra_msa_chunk_res)))
 
+        self._emit_progress("compile_start", subgraph="extra_msa_block_fused", shape=[num_extra_seq, num_res, ec_m, ec_z], chunk_seq=chunk_s, chunk_res=chunk_r)
+        t_stage = time.perf_counter()
         self._fused_extra_row_model = build_parameterized_extra_msa_row_attn_coreml(
             chunk_seq=chunk_s,
             num_res=num_res,
@@ -1786,6 +1947,8 @@ class CoreMLHybridRuntime:
             compute_units=self.compute_units,
         )
         compiled_count += 1
+        self._add_timing("compile_fused_extra_s", time.perf_counter() - t_stage)
+        self._emit_progress("compile_done", subgraph="extra_msa_block_fused", elapsed_s=time.perf_counter() - t_stage)
 
         self._fused_extra_msa_shape = (num_extra_seq, num_res, ec_m)
         self._extra_msa_chunk_seq = chunk_s
@@ -2082,12 +2245,15 @@ class CoreMLHybridRuntime:
         else:
           reason = 'failed_bucket_fallback'
       self.compaction_counts[reason] = self.compaction_counts.get(reason, 0) + 1
+    t_copy0 = time.perf_counter()
     feed_msa = {
         "msa_act": _as_c_f32(msa_act),
         "msa_mask": _as_c_f32(msa_mask),
         "pair_act": _as_c_f32(pair_act),
     }
     feed_msa.update(self._msa_opm_weights[(module_path, idx)])
+    self._add_timing("main_gpu_copy_s", time.perf_counter() - t_copy0)
+    t_msa0 = time.perf_counter()
     try:
       out_msa = msa_model.predict(feed_msa)
     except Exception as exc:
@@ -2105,6 +2271,8 @@ class CoreMLHybridRuntime:
       msa_act, msa_mask, inverse = original_msa, original_mask, None
       feed_msa.update(msa_act=_as_c_f32(msa_act), msa_mask=_as_c_f32(msa_mask))
       out_msa = self._fused_msa_opm_model.predict(feed_msa)
+    self._add_timing("main_gpu_msa_opm_s", time.perf_counter() - t_msa0)
+    t_copy1 = time.perf_counter()
     if inverse is not None:
       out_msa['msa_out'] = out_msa['msa_out'][inverse]
       self.compaction_counts['executed'] = self.compaction_counts.get('executed', 0) + 1
@@ -2114,15 +2282,21 @@ class CoreMLHybridRuntime:
         "pair_mask": _as_c_f32(pair_mask),
     }
     feed_pair.update(self._pair_weights[(module_path, idx)])
+    self._add_timing("main_gpu_copy_s", time.perf_counter() - t_copy1)
+    t_pair0 = time.perf_counter()
     out_pair = self._fused_pair_model.predict(feed_pair)
+    self._add_timing("main_gpu_pair_s", time.perf_counter() - t_pair0)
 
     self.call_counts[f"{module_path}/fused_block"] = (
         self.call_counts.get(f"{module_path}/fused_block", 0) + 1
     )
-    return (
+    t_copy2 = time.perf_counter()
+    res = (
         np.array(out_msa["msa_out"], dtype=msa_act.dtype, copy=True, order="C"),
         np.array(out_pair["out"], dtype=pair_act.dtype, copy=True, order="C"),
     )
+    self._add_timing("main_gpu_copy_s", time.perf_counter() - t_copy2)
+    return res
 
   def run_extra_msa_block_fused(
       self,
@@ -2134,17 +2308,21 @@ class CoreMLHybridRuntime:
       pair_mask: np.ndarray,
   ) -> Tuple[np.ndarray, np.ndarray]:
     """Runs full Extra-MSA block (RowAttn + ColGlobalAttn + Trans + OPM + PairStack) via Core ML."""
+    t_extra_total = time.perf_counter()
     idx = int(layer_idx)
     w = self._extra_msa_weights[(module_path, idx)]
     s_total, n_res, c_m = msa_act.shape
     cs = self._extra_msa_chunk_seq
     cr = self._extra_msa_chunk_res
 
+    t_c = time.perf_counter()
     msa_f32 = _as_c_f32(msa_act)
     mask_f32 = _as_c_f32(msa_mask)
     pair_f32 = _as_c_f32(pair_act)
+    self._add_timing("extra_copy_s", time.perf_counter() - t_c)
 
     # 1. Precompute pair bias [1, H, N, N] once per layer (tiny fp32 op on CPU).
+    t_pb = time.perf_counter()
     pb_w = w["pair_bias"]
     p_mean = pair_f32.mean(axis=-1, keepdims=True)
     p_var = np.mean((pair_f32 - p_mean) ** 2, axis=-1, keepdims=True)
@@ -2153,8 +2331,10 @@ class CoreMLHybridRuntime:
         np.einsum("ijc,ch->hij", p_norm, pb_w["mr_fb_w"], optimize=True)[None, ...],
         dtype=np.float32,
     )
+    self._add_timing("extra_pair_bias_s", time.perf_counter() - t_pb)
 
     # 2. Chunked MSARowAttentionWithPairBias along S_extra.
+    t_row = time.perf_counter()
     msa_after_row = np.empty_like(msa_f32)
     row_w = w["row"]
     for s0 in range(0, s_total, cs):
@@ -2176,8 +2356,10 @@ class CoreMLHybridRuntime:
       feed_row.update(row_w)
       out_row = self._fused_extra_row_model.predict(feed_row)["msa_out"]
       msa_after_row[s0:s1] = out_row[:valid]
+    self._add_timing("extra_row_s", time.perf_counter() - t_row)
 
     # 3. Chunked MSAColumnGlobalAttention along N_res.
+    t_col = time.perf_counter()
     msa_after_col = np.empty_like(msa_after_row)
     col_w = w["col"]
     for r0 in range(0, n_res, cr):
@@ -2200,8 +2382,10 @@ class CoreMLHybridRuntime:
       feed_col.update(col_w)
       out_col = self._fused_extra_col_model.predict(feed_col)["msa_out_t"]
       msa_after_col[:, r0:r1, :] = np.transpose(out_col[:valid], (1, 0, 2))
+    self._add_timing("extra_col_s", time.perf_counter() - t_col)
 
     # 4. Chunked MSATransition + OuterProductMean along S_extra with fp32 accumulation.
+    t_to = time.perf_counter()
     msa_final = np.empty_like(msa_after_col)
     opm_sum = np.zeros_like(pair_f32, dtype=np.float32)
     to_w = w["trans_opm"]
@@ -2227,22 +2411,29 @@ class CoreMLHybridRuntime:
 
     norm = (mask_f32.T @ mask_f32)[:, :, None] + np.float32(1e-3)
     pair_after_opm = pair_f32 + (opm_sum + w["op_ob"]) / norm
+    self._add_timing("extra_trans_opm_s", time.perf_counter() - t_to)
 
     # 5. Fused 5-op Pair Stack via shared parameterized Core ML model.
+    t_ep = time.perf_counter()
     feed_pair = {
         "pair_act": _as_c_f32(pair_after_opm),
         "pair_mask": _as_c_f32(pair_mask),
     }
     feed_pair.update(self._pair_weights[(module_path, idx)])
     out_pair = self._fused_pair_model.predict(feed_pair)
+    self._add_timing("extra_pair_s", time.perf_counter() - t_ep)
 
     self.call_counts[f"{module_path}/fused_extra_block"] = (
         self.call_counts.get(f"{module_path}/fused_extra_block", 0) + 1
     )
-    return (
+    t_c2 = time.perf_counter()
+    res = (
         np.array(msa_final, dtype=msa_act.dtype, copy=True, order="C"),
         np.array(out_pair["out"], dtype=pair_act.dtype, copy=True, order="C"),
     )
+    self._add_timing("extra_copy_s", time.perf_counter() - t_c2)
+    self._add_timing("extra_block_total_s", time.perf_counter() - t_extra_total)
+    return res
 
   def run_pair_stack_fused(
       self,
