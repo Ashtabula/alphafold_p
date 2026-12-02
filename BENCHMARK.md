@@ -1,11 +1,14 @@
 # Portable AlphaFold2 benchmark
 
-Clone this repository into any directory, enter it, and run `python3 run.py`. Without arguments, the launcher automatically selects NPU hybrid on macOS or CUDA GPU on Linux/WSL, runs all five fixed public targets, and acquires missing public MSAs without prompts. Verified existing assets are reused. Optional overrides:
+From a new source checkout, run `python3 run.py --prepare` once to provision
+software and model weights. Then run `python3 run.py` offline. With no options,
+the benchmark selects NPU hybrid on macOS or CUDA GPU on Linux/WSL and runs all
+five fixed public targets without prompts. Optional overrides:
 
 ```sh
+python3 run.py --prepare --reuse-root /path/to/verified-input-bundle
 python3 run.py --device npu --target gfp
 python3 run.py --device gpu --target all
-python3 run.py --device npu --target all --no-fetch-msas
 python3 run.py --list
 ```
 
@@ -13,39 +16,28 @@ No Loop session, runner ID or historical build path is needed on the command lin
 
 ## Assets and first run
 
-The source clone contains no weights, interpreter or installed native binary.
-`run.py` provisions a compatible interpreter and hash-locked environment in
-`.alphafold/`, builds both Core ML bridges from pinned source/patch inputs on
-Mac, checks their source/build/binary/wrapper integrity, and runs real native
-smokes. Existing system Python is only a read-only base when compatible; a
-mismatched caller acquires the pinned portable distribution. Explicit package,
-compiler and pip scratch paths are clone-local. The compiler/SDK and NVIDIA
-driver remain external. Installation and uninstall hold a clone-specific lock
-through child execution. `python3 run.py --install-only` validates software
-without downloading the large parameter archive. CUDA runtime acceptance is
-not claimed without an actual NVIDIA run.
+The source clone includes every benchmark FASTA and its compressed A3M under
+[`benchmark_inputs/`](benchmark_inputs/README.md). The launcher verifies the
+fixed sequence identity, FASTA and alignment hashes, and the A3M row count and
+width while unpacking or reusing each dataset. The extracted files live under
+`bundled_targets/` inside the asset directory. Existing local alignments are
+preserved separately. The benchmark has no public MSA submission or download
+step. Archived GFP and T1079 use their original pinned MSA bytes. The three
+larger targets use separately pinned datasets, described by their manifests.
+Compare only identical sequence, alignment, processed-feature and weight hashes.
 
-The default asset bundle is `.alphafold/assets/`. An explicit `--asset-dir`
-selects a writable bundle outside installer ownership; uninstall preserves it.
-`--reuse-root /path/to/bundle` imports existing verified inputs read-only
-(weights may be linked, alignments are copied). Bundles contain
-`params/params_model_3_ptm.npz` and `targets/<accession>/target.fasta`, `msa.a3m`
-and `manifest.json`. Missing weights trigger the official parameter archive
-download, verified against its archive hash before bounded member extraction
-and verification of the distinct required model hash. Partial downloads remain
-for retries; exact verified local weights avoid the large download. Chemistry
-data are acquired from a fixed revision with the original required hash.
+The one-time `--prepare` command provisions a compatible interpreter and a
+hash-locked environment in `.alphafold/`. On Mac it builds and checks both Core
+ML bridges and runs native smokes. The compiler/SDK and NVIDIA driver remain
+external. `--install-only` validates software without downloading model weights.
 
-Historical GFP and T1079 MSA hashes remain pinned. If those bytes cannot be
-imported, the automatic benchmark permits a newly acquired public ColabFold
-dataset (`--fetch-msas` is the explicit equivalent). Its date/service/ticket/archive hash and
-frozen alignment hash are recorded separately; it must not be compared as the
-historical dataset. With `--no-fetch-msas`, missing alignments are an error. No private
-sequence is submitted: this launcher uses only the five fixed public targets.
-`--prepare --target all --fetch-msas` prepares inputs without inference after
-software installation. Transfer the same frozen bundle to CUDA machines,
-dereferencing weight links when copying. Compare only identical sequence,
-alignment, processed-feature and weight hashes.
+The default asset directory is `.alphafold/assets/`. `--asset-dir` chooses a
+writable external directory that uninstall preserves. `--reuse-root` accepts
+`params/params_model_3_ptm.npz` and reuses it only after hashing. If no verified
+weights are available, the explicit `--prepare` command downloads the official
+archive and checks the archive and model-member hashes separately. The ordinary
+benchmark requires the prepared environment and verified local weights. Transfer
+weights to other machines by copying bytes if your local bundle uses a symlink.
 
 `python3 uninstall.py` removes `.alphafold/` software, interpreter, builds,
 owned downloads, caches and temporary state. It preserves `benchmark_results/`,

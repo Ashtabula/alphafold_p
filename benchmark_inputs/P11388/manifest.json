@@ -1,0 +1,20 @@
+{
+  "aligned_unique_rows": 15321,
+  "dataset_profile": "public-colabfold-env-20261202",
+  "fasta_sha256": "d58aff3ef0de3202c07297737611242b0a5c008128e787d72d0d6e04d5dcf510",
+  "historical_msa_match": false,
+  "historical_msa_sha256": null,
+  "length": 1531,
+  "msa_bytes": 24853623,
+  "msa_gzip_sha256": "6ec44dab9eb75d011ad2a8320dc16cd159d4cfc2ee1a38eeec83eec40bae87c4",
+  "msa_rows": 15333,
+  "msa_sha256": "3f796479a72597d00cf2bc5574e7c513c4f95c172dfb2a1d321e6247eb914874",
+  "provenance": {
+    "archive_sha256": "b542d226e777a5bde3087c8576933be597b93c56c1c173aebfa3660e319814ef",
+    "mode": "env",
+    "source": "https://api.colabfold.com"
+  },
+  "sequence_sha256": "761da99e636939921184b716e7ba5e440765a070c13385f413f8172c5649afbc",
+  "sequence_source": "https://rest.uniprot.org/uniprotkb/P11388.fasta",
+  "target": "P11388"
+}

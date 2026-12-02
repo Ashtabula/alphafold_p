@@ -1,19 +1,16 @@
-"""Fixed biological inputs; reuse verified local assets before fetching new public MSAs."""
+"""Verify bundled benchmark inputs and provision weights only on request."""
+import gzip
 import hashlib
-import html
-import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import sys
 import tarfile
-import time
-import urllib.parse
-import urllib.request
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+BUNDLED_INPUTS = ROOT/'benchmark_inputs'
 GFP = ('MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLV'
        'TTFSYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLV'
        'NRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLAD'
@@ -43,8 +40,6 @@ def save(path, value):
 
 
 def sequence(text):
-    match = re.search(r'<pre[^>]*>(.*?)</pre>', text, re.I | re.S)
-    if match: text = html.unescape(re.sub(r'<[^>]*>', '', match.group(1)))
     lines = text.strip().splitlines()
     if not lines or not lines[0].startswith('>') or any(s.startswith('>') for s in lines[1:]): raise ValueError('Expected a single FASTA record')
     return ''.join(''.join(lines[1:]).split()).upper()
@@ -74,10 +69,6 @@ def check_msa(path, seq, expected=None):
                 if rows == 1: query.append(aligned)
     if rows < 2 or width != len(seq) or ''.join(query) != seq: raise ValueError(f'A3M lacks matching query and homolog rows: {path}')
     return h, rows
-
-
-def request(url, data=None):
-    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={'User-Agent': 'alphafold-portable-benchmark/1.0'}), timeout=90) as response: return response.read()
 
 
 def find_builds(reuse):
@@ -121,7 +112,7 @@ def select_dependency(assets, builds, explicit=None):
     raise FileNotFoundError('Verified macOS installation not found; use --dependency-build once (see BENCHMARK.md).')
 
 
-def stage_weights(assets, builds):
+def stage_weights(assets, builds, *, allow_download=False):
     path = assets/'params/params_model_3_ptm.npz'
     if path.is_file():
         if digest(path) != WEIGHTS_SHA256: raise ValueError('Model weights SHA256 mismatch')
@@ -130,6 +121,8 @@ def stage_weights(assets, builds):
         for candidate in (build/'gfp_inputs/params/params_model_3_ptm.npz', build/'params/params_model_3_ptm.npz'):
             if candidate.is_file() and digest(candidate) == WEIGHTS_SHA256:
                 path.parent.mkdir(parents=True, exist_ok=True); path.symlink_to(candidate.resolve()); return path
+    if not allow_download:
+        raise FileNotFoundError('Verified model weights are missing. Run python3 run.py --prepare once or pass --reuse-root with verified weights.')
     # Official archive identity and model-member identity are distinct pins.
     from scripts.managed_install import download
     downloads = assets/'downloads'; downloads.mkdir(exist_ok=True)
@@ -151,64 +144,53 @@ def stage_weights(assets, builds):
     return path
 
 
-def public_msa(directory, seq):
-    api = 'https://api.colabfold.com'; ticket = directory/'ticket.json'
-    if ticket.is_file(): response = json.loads(ticket.read_text())
-    else:
-        response = json.loads(request(api+'/ticket/msa', urllib.parse.urlencode({'q': '>101\n'+seq+'\n', 'mode': 'env'}).encode())); save(ticket, response)
-    deadline = time.monotonic() + 1800
-    while response.get('status') in ('RUNNING', 'PENDING', 'UNKNOWN'):
-        if time.monotonic() >= deadline: raise TimeoutError('Public MSA service timeout (1800 seconds); ticket retained')
-        time.sleep(10); response = json.loads(request(api+'/ticket/'+response['id'])); print('MSA', response, flush=True)
-    if response.get('status') != 'COMPLETE': raise RuntimeError(f'Public MSA service: {response}')
-    content = request(api+'/result/download/'+response['id']); archive_sha = hashlib.sha256(content).hexdigest()
-    partial = directory/'msa.a3m.partial'
-    with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as tar, partial.open('wb') as out:
-        for name in ('uniref.a3m', 'bfd.mgnify30.metaeuk30.smag30.a3m'):
-            member = tar.getmember(name)
-            if not member.isfile() or member.size > 512*1024**2: raise ValueError('Unexpected MSA archive member')
-            out.write(tar.extractfile(member).read().replace(b'\x00', b'').rstrip() + b'\n')
-    check_msa(partial, seq); partial.replace(directory/'msa.a3m')
-    return {'source': api, 'mode': 'env', 'ticket': response['id'], 'archive_sha256': archive_sha}
+def prepare_target(assets, key):
+    """Materialize one exact bundled dataset without a network route."""
+    name, length, _, _, historical_msa_sha = TARGETS[key]
+    source = BUNDLED_INPUTS/name
+    manifest = json.loads((source/'manifest.json').read_text(encoding='utf-8'))
+    fasta_bytes = (source/'target.fasta').read_bytes()
+    seq = check_sequence(sequence(fasta_bytes.decode('utf-8')), key)
+    msa_sha = manifest['msa_sha256']
+    if (manifest['target'] != name or manifest['length'] != length
+            or manifest['sequence_sha256'] != hashlib.sha256(seq.encode()).hexdigest()
+            or manifest['fasta_sha256'] != hashlib.sha256(fasta_bytes).hexdigest()
+            or not re.fullmatch(r'[0-9a-f]{64}', msa_sha)
+            or manifest['historical_msa_sha256'] != historical_msa_sha
+            or (historical_msa_sha is not None and msa_sha != historical_msa_sha)):
+        raise ValueError(f'{name}: bundled dataset identity mismatch')
 
-
-def prepare_target(assets, key, builds, fetch=False):
-    name, n, _, url, pinned = TARGETS[key]; directory = assets/'targets'/name; directory.mkdir(parents=True, exist_ok=True)
-    fasta = directory/'target.fasta'; msa = directory/'msa.a3m'; receipt = directory/'manifest.json'
-    old = json.loads(receipt.read_text()) if receipt.is_file() else None
-    if fasta.is_file(): seq = check_sequence(sequence(fasta.read_text()), key)
-    else:
-        seq = GFP if key == 'gfp' else None
-        for b in builds:
-            for p in (b/'shape-c3-target-data'/(name+'.fasta'), b/'shape-c4-homologs'/(name+'.fasta'), b/'shape-c5-homologs'/(name+'.fasta'), b/'targets'/name/'target.fasta'):
-                if seq is None and p.is_file():
-                    try: seq = check_sequence(sequence(p.read_text()), key)
-                    except ValueError: continue
-        if seq is None and url: seq = check_sequence(sequence(request(url).decode()), key)
-        if seq is None: raise FileNotFoundError(f'{name}: missing fixed FASTA; place it in {fasta}')
-        fasta.write_text(f'>{name}\n{check_sequence(seq,key)}\n')
-    expected = (old or {}).get('msa_sha256') or pinned; provenance = (old or {}).get('provenance', {'source': 'local supplied A3M'})
-    profile = (old or {}).get('dataset_profile', 'historical-exact' if pinned else 'local-frozen')
-    if not msa.is_file():
-        if old: raise FileNotFoundError(f'{name}: frozen MSA missing; restore original bytes')
-        for b in builds:
-            candidates = [b/'targets'/name/'msa.a3m']
-            if key == 'gfp': candidates.append(b/'gfp_inputs/uniref.a3m')
-            for d in (b/'shape-c4-homologs', b/'shape-c5-homologs'):
-                if d.is_dir(): candidates.extend(d.rglob('*.a3m'))
-            for p in candidates:
-                if not p.is_file(): continue
-                try: check_msa(p, seq, expected)
-                except (ValueError, OSError, UnicodeError): continue
-                shutil.copyfile(p, msa); provenance = {'source': 'reused local alignment', 'original_path': str(p)}; break
-            if msa.is_file(): break
+    # Content-address the new cache so existing local datasets remain intact.
+    directory = assets/'bundled_targets'/name/msa_sha
+    directory.mkdir(parents=True, exist_ok=True)
+    fasta, msa = directory/'target.fasta', directory/'msa.a3m'
+    with tempfile.TemporaryDirectory(dir=directory, prefix='.stage-') as scratch:
+        scratch = Path(scratch)
+        candidate = msa
         if not msa.is_file():
-            if not fetch: raise FileNotFoundError(f'{name}: missing homolog MSA; use --fetch-msas once')
-            print(name+': acquiring a fresh public dataset; historical comparisons require identical hashes',flush=True)
-            provenance = public_msa(directory, seq)
-            expected = None; profile = 'public-colabfold-env-'+time.strftime('%Y%m%d')
-    h, rows = check_msa(msa, seq, expected)
-    manifest = {'target': name, 'length': n, 'sequence_sha256': hashlib.sha256(seq.encode()).hexdigest(), 'fasta_sha256': digest(fasta), 'msa_sha256': h, 'msa_rows': rows, 'sequence_source': url or 'archived GFP sequence', 'provenance': provenance, 'dataset_profile':profile, 'historical_msa_sha256':pinned, 'historical_msa_match':bool(pinned and h == pinned)}
-    if old and any(old.get(k) != manifest[k] for k in ('target','length','sequence_sha256','fasta_sha256','msa_sha256','msa_rows')): raise ValueError('Frozen benchmark manifest differs')
-    if not old: save(receipt, manifest)
+            archive = source/'msa.a3m.gz'
+            if digest(archive) != manifest['msa_gzip_sha256']:
+                raise ValueError(f'{name}: bundled MSA archive SHA256 mismatch')
+            candidate = scratch/'msa.a3m'
+            with gzip.open(archive, 'rb') as compressed, candidate.open('wb') as out:
+                shutil.copyfileobj(compressed, out)
+        _, rows = check_msa(candidate, seq, msa_sha)
+        if candidate.stat().st_size != manifest['msa_bytes'] or rows != manifest['msa_rows']:
+            raise ValueError(f'{name}: bundled MSA size or row count mismatch')
+        if fasta.is_file() and fasta.read_bytes() != fasta_bytes:
+            raise ValueError(f'{name}: cached benchmark FASTA changed')
+        if candidate != msa:
+            candidate.replace(msa)
+        if not fasta.is_file():
+            pending_fasta = scratch/'target.fasta'
+            pending_fasta.write_bytes(fasta_bytes)
+            pending_fasta.replace(fasta)
+        receipt = scratch/'manifest.json'
+        save(receipt, manifest)
+        receipt.replace(directory/'manifest.json')
     return dict(manifest, fasta=str(fasta), msa=str(msa))
+
+
+# Benchmark input staging: bundled FASTA and A3M, verified before local extraction.
+# Upstream: the portable benchmark frontend and its fixed public target profiles.
+# Environment: Python 3.12 macOS arm64 / Python 3.11 Linux x86_64. Updated 2026-12-02 EST.

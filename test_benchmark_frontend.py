@@ -1,5 +1,6 @@
 """Standard-library frontend tests (no accelerator or model weights needed)."""
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -35,11 +36,11 @@ class FrontendTests(unittest.TestCase):
         with self.assertRaises(ValueError): assets.check_sequence('A'*238,'gfp')
 
     def test_automatic_suite_and_explicit_overrides(self):
-        for args,keys,fetch in [([],list(assets.TARGETS),True),(['--target','gfp','--no-fetch-msas'],['gfp'],False),(['--target','500','--fetch-msas'],['500'],True)]:
-            with self.subTest(args=args), tempfile.TemporaryDirectory() as d, patch.object(run,'ROOT',Path(d)), patch.object(run,'find_builds',return_value=[]), patch.object(run,'stage_weights'), patch.object(run,'select_dependency',return_value='/unused/bridge'), patch.object(run,'command',return_value='fixture'), patch.object(run,'prepare_target',side_effect=lambda root,key,builds,fetch: dict(target=assets.TARGETS[key][0],length=assets.TARGETS[key][1])) as prepare, patch.object(run,'run_one',return_value=dict(status='PASS',exit_code=0)) as execute, patch('sys.argv',['benchmark_runner.py','--device','gpu','--asset-dir',d+'/assets']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
+        for args,keys in [([],list(assets.TARGETS)),(['--target','gfp','--no-fetch-msas'],['gfp']),(['--target','500','--fetch-msas'],['500'])]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as d, patch.object(run,'ROOT',Path(d)), patch.object(run,'find_builds',return_value=[]), patch.object(run,'stage_weights') as weights, patch.object(run,'select_dependency',return_value='/unused/bridge'), patch.object(run,'command',return_value='fixture'), patch.object(run,'prepare_target',side_effect=lambda root,key: dict(target=assets.TARGETS[key][0],length=assets.TARGETS[key][1])) as prepare, patch.object(run,'run_one',return_value=dict(status='PASS',exit_code=0)) as execute, patch('sys.argv',['benchmark_runner.py','--device','gpu','--asset-dir',d+'/assets']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
                 self.assertEqual(run.main(),0)
                 self.assertEqual([c.args[1] for c in prepare.call_args_list],keys)
-                self.assertTrue(all(c.args[3] is fetch for c in prepare.call_args_list))
+                self.assertIs(weights.call_args.kwargs['allow_download'],False)
                 self.assertEqual(execute.call_count,len(keys))
                 self.assertTrue(all(c.args[0]['warm_runs']==1 for c in execute.call_args_list))
                 self.assertTrue(all(c.args[0]['backend']=='gpu' for c in execute.call_args_list))
@@ -55,15 +56,25 @@ class FrontendTests(unittest.TestCase):
 
     def test_manifest_freezes(self):
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d); path=root/'targets/GFP'; path.mkdir(parents=True)
-            (path/'target.fasta').write_text('>GFP\n'+assets.GFP+'\n')
-            msa=path/'msa.a3m'; msa.write_text('>q\n'+assets.GFP+'\n>h\n'+assets.GFP[:-1]+'A\n')
+            root=Path(d)
+            source=root/'bundle/GFP'; source.mkdir(parents=True)
+            fasta=source/'target.fasta'; fasta.write_text('>GFP\n'+assets.GFP+'\n')
+            raw=('>q\n'+assets.GFP+'\n>h\n'+assets.GFP[:-1]+'A\n').encode()
+            archive=source/'msa.a3m.gz'; archive.write_bytes(gzip.compress(raw, mtime=0))
+            manifest=dict(target='GFP',length=238,sequence_sha256=hashlib.sha256(assets.GFP.encode()).hexdigest(),
+                          fasta_sha256=assets.digest(fasta),msa_sha256=hashlib.sha256(raw).hexdigest(),
+                          historical_msa_sha256=None,msa_bytes=len(raw),msa_rows=2,msa_gzip_sha256=assets.digest(archive))
+            assets.save(source/'manifest.json',manifest)
             entry=(*assets.TARGETS['gfp'][:4],None)
-            with patch.dict(assets.TARGETS,{'gfp':entry}):
-                first=assets.prepare_target(root,'gfp',[])
-                self.assertEqual(assets.prepare_target(root,'gfp',[]),first)
-                msa.write_text(msa.read_text().replace('>h','>changed'))
-                with self.assertRaises(ValueError): assets.prepare_target(root,'gfp',[])
+            with patch.dict(assets.TARGETS,{'gfp':entry}), patch.object(assets,'BUNDLED_INPUTS',source.parent):
+                first=assets.prepare_target(root/'cache','gfp')
+                self.assertEqual(assets.prepare_target(root/'cache','gfp'),first)
+                msa=Path(first['msa']); msa.write_text(msa.read_text().replace('>h','>changed'))
+                with self.assertRaisesRegex(ValueError,'MSA SHA256 mismatch'):
+                    assets.prepare_target(root/'cache','gfp')
+                archive.write_bytes(b'corrupt bundle')
+                with self.assertRaisesRegex(ValueError,'bundle.*archive SHA256 mismatch'):
+                    assets.prepare_target(root/'fresh','gfp')
 
     def test_status_and_csv(self):
         self.assertEqual(run.terminal_code(-9),137); self.assertEqual(run.terminal_code(75),75)
@@ -83,7 +94,10 @@ class FrontendTests(unittest.TestCase):
                 member=tarfile.TarInfo('params_model_3_ptm.npz'); member.size=len(payload)
                 tar.addfile(member,io.BytesIO(payload))
             with patch('scripts.managed_install.download') as download, patch.object(assets,'WEIGHTS_SHA256',hashlib.sha256(payload).hexdigest()):
-                target=assets.stage_weights(root,[])
+                with self.assertRaisesRegex(FileNotFoundError,'Verified model weights are missing'):
+                    assets.stage_weights(root,[])
+                download.assert_not_called()
+                target=assets.stage_weights(root,[],allow_download=True)
                 self.assertEqual(target.read_bytes(),payload)
                 self.assertEqual(download.call_count,1)
                 self.assertEqual(assets.stage_weights(root,[]),target)
@@ -92,23 +106,15 @@ class FrontendTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'weights SHA256 mismatch'):
                     assets.stage_weights(root,[])
 
-    def test_missing_and_fresh_public_dataset_profiles(self):
-        with tempfile.TemporaryDirectory() as d:
-            root=Path(d)
-            with self.assertRaisesRegex(FileNotFoundError,'missing homolog MSA'):
-                assets.prepare_target(root,'gfp',[],False)
-            def acquired(directory,seq):
-                (directory/'msa.a3m').write_text('>q\n'+seq+'\n>h\n'+seq+'\n')
-                return dict(source='controlled service fixture',ticket='fixture',mode='env')
-            with patch.object(assets,'public_msa',side_effect=acquired) as acquire:
-                manifest=assets.prepare_target(root,'gfp',[],True)
-                self.assertTrue(manifest['dataset_profile'].startswith('public-colabfold-env-'))
-                self.assertFalse(manifest['historical_msa_match'])
-                self.assertEqual(assets.prepare_target(root,'gfp',[],True),manifest)
-                self.assertEqual(acquire.call_count,1)
-                (root/'targets/GFP/msa.a3m').unlink()
-                with self.assertRaisesRegex(FileNotFoundError,'frozen MSA missing'):
-                    assets.prepare_target(root,'gfp',[],True)
+    def test_all_packaged_datasets_extract_offline(self):
+        with tempfile.TemporaryDirectory() as d, patch('socket.create_connection', side_effect=AssertionError('network access')):
+            for key,(name,length,*_) in assets.TARGETS.items():
+                with self.subTest(target=name):
+                    result=assets.prepare_target(Path(d),key)
+                    self.assertEqual(result['length'],length)
+                    self.assertEqual(assets.digest(result['msa']),result['msa_sha256'])
+                    self.assertGreater(result['msa_rows'],1)
+                    self.assertEqual(result['historical_msa_match'], name in ('GFP','T1079'))
 
     def test_cuda_lock_requires_gpu_runtime_and_pinned_hashes(self):
         root=Path(__file__).resolve().parent
@@ -145,6 +151,8 @@ class FrontendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=scratch,prefix='root with spaces ') as d:
             candidate=Path(d); (candidate/'scripts').mkdir()
             (candidate/'run.py').write_bytes((root/'run.py').read_bytes())
+            (candidate/'.alphafold').mkdir()
+            (candidate/'.alphafold/installation.json').touch()
             (candidate/'scripts/managed_install.py').write_text(
                 'import contextlib, os, sys\n'
                 'def ensure(*args,**kwargs): return sys.executable\n'
@@ -184,3 +192,5 @@ class FrontendTests(unittest.TestCase):
 if __name__ == '__main__': unittest.main()
 
 # 2026-12-01: Add all-target, MSA override and unchanged warm-run regression tests (lines 37).
+
+# 2026-12-02: Cover bundled input integrity, offline staging and explicit provisioning.

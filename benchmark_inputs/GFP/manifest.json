@@ -1,0 +1,19 @@
+{
+  "aligned_unique_rows": 341,
+  "dataset_profile": "historical-exact",
+  "fasta_sha256": "1c3cf405b964748666e82d35f54324b4a0c96813da03dea25c5de58198618f2b",
+  "historical_msa_match": true,
+  "historical_msa_sha256": "880127b1a72e0b1752a0f5b89da7e3106301870e9bdde397eca3a8c57af8de94",
+  "length": 238,
+  "msa_bytes": 108331,
+  "msa_gzip_sha256": "76d5b6b01bf641119451098590adfe0e1145590e5604040b7628a70e76b6653d",
+  "msa_rows": 353,
+  "msa_sha256": "880127b1a72e0b1752a0f5b89da7e3106301870e9bdde397eca3a8c57af8de94",
+  "provenance": {
+    "reference_commit": "84c4865db19e219e21707f4ec75525597b9faf97",
+    "source": "Archived AlphaFold GFP benchmark profile"
+  },
+  "sequence_sha256": "44f2688342a00e4b01e82be5e655b26499f981515d5da9a6076315627355b403",
+  "sequence_source": "archived GFP sequence",
+  "target": "GFP"
+}

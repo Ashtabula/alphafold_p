@@ -27,8 +27,9 @@ on the external volume.
 Inputs must contain authentic `gfp.fasta`, `uniref.a3m`, and
 `params/params_model_3_ptm.npz`. Setup verifies accepted SHA256 values and links
 them as read-only inputs without copying weights. It stages the stereo properties
-dependency into `alphafold/common`. Weights, alignments, binaries, environments,
-local configuration, outputs and logs are excluded from source publication.
+dependency into `alphafold/common`. User-supplied weights and alignments, binaries,
+environments, local configuration, outputs and logs are excluded from source
+publication. The standalone benchmark includes its separate fixed datasets.
 `--control /absolute/parity-c7-cli-gpu` optionally configures archived-control
 comparison; ordinary inference does not require that control.
 

@@ -1,0 +1,20 @@
+{
+  "aligned_unique_rows": 7655,
+  "dataset_profile": "historical-exact",
+  "fasta_sha256": "e025f68c31be4aea80cb355c53165dfb59e0460531c30e5b544bd405126fd90b",
+  "historical_msa_match": true,
+  "historical_msa_sha256": "4d883715132a477d61cd2b58d76c8e1c0dc25199fe83307c0bb0349c4856db75",
+  "length": 505,
+  "msa_bytes": 4439227,
+  "msa_gzip_sha256": "c9a0793ba6e46d95b35a369467332053ecd79a359d9eaea27d947ae645c675e5",
+  "msa_rows": 7666,
+  "msa_sha256": "4d883715132a477d61cd2b58d76c8e1c0dc25199fe83307c0bb0349c4856db75",
+  "provenance": {
+    "archive_sha256": "375fbb9568a76d736e330375fcfb1849b2c0c75a47a043c6e719ea19da0a2ef6",
+    "reference_commit": "cd1f22c22ec31f28e774d0e659d0a07d20d136ba",
+    "source": "https://api.colabfold.com"
+  },
+  "sequence_sha256": "755cff0de1fa657782bc064dfbb72427cfb78521d01ebe10eb42ed05e324b8d9",
+  "sequence_source": "https://predictioncenter.org/casp14/target.cgi?target=T1079&view=sequence",
+  "target": "T1079"
+}

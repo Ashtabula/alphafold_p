@@ -7,17 +7,26 @@
 ```sh
 git clone https://github.com/Ashtabula/alphafold_p.git
 cd alphafold_p
+python3 run.py --prepare
 python3 run.py
 ```
 
-The command automatically runs all five fixed public benchmark targets (GFP/500/1000/1500/2000), without interactive prompts. It selects NPU hybrid on Apple Silicon macOS and CUDA GPU on Linux/WSL, reuses verified assets, and acquires missing public MSAs automatically. Use `--device gpu|npu`, `--target gfp|500|1000|1500|2000|all` or `--no-fetch-msas` to override these defaults. Each target runs one cold and one warm prediction by default. The stdlib bootstrap
-selects the platform before importing scientific packages. It installs a
-clone-owned environment under `.alphafold/`; a mismatched caller automatically
-downloads the release-pinned, SHA256-verified portable interpreter. No global
-activation, package-manager installation, shell configuration, Loop session,
-or historical environment is required. `--install-only` installs software
-without requesting model weights or inference. `--managed-python` also uses
-the pinned portable interpreter when the caller is already compatible.
+On a new clone, `--prepare` installs the software and provisions the model
+weights once. Reuse verified local weights with `--prepare --reuse-root PATH`
+to avoid downloading the official archive. After preparation, `python3 run.py`
+uses local inputs and runs all five fixed public benchmark targets
+(GFP/500/1000/1500/2000) without network access or prompts. The source checkout
+includes the FASTA and MSA for every target. Use `--device gpu|npu` or
+`--target gfp|500|1000|1500|2000|all` to override the platform default and test
+selection. Each target runs one cold and one warm prediction by default.
+
+The stdlib bootstrap selects the platform before importing scientific packages.
+Preparation installs a clone-owned environment under `.alphafold/`; a mismatched
+caller acquires the release-pinned, SHA256-verified portable interpreter. No
+global activation, package-manager install, shell change, Loop session or prior
+environment is required. `--install-only` installs software without acquiring
+weights. `--managed-python` also uses the pinned interpreter when the current
+caller is already compatible.
 
 Supported targets are Apple Silicon macOS (CPython 3.12) and Linux/WSL x86_64
 with NVIDIA CUDA 12 (CPython 3.11). macOS needs an existing Apple SDK/C++
@@ -55,8 +64,9 @@ The launcher also accepts `python3 run.py install` and `python3 run.py uninstall
 for compatibility. Installation works in an independently named source checkout;
 no particular repository owner, Git remote or account is required. Keep LICENSE,
 upstream notices and citation information when redistributing source. Local
-installations, assets, results, logs, credentials and internal validation records
-are excluded from source releases. Review paths and service receipts before
+installations, model weights, results, logs, credentials and internal validation
+records are excluded from source releases. The fixed benchmark FASTA and A3M
+inputs are tracked under `benchmark_inputs/`. Review paths and service receipts before
 sharing benchmark reports or dataset manifests.
 
 This package provides an implementation of the inference pipeline of AlphaFold

@@ -193,7 +193,23 @@ def write_results(out, records):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--device',choices=['gpu','npu']); p.add_argument('--target',choices=[*TARGETS,'all'],default='all'); p.add_argument('--asset-dir',type=Path,default=ROOT/'.alphafold/assets'); p.add_argument('--reuse-root',action='append',default=[]); p.add_argument('--dependency-build',type=Path); p.add_argument('--python',type=Path); msa=p.add_mutually_exclusive_group(); msa.add_argument('--fetch-msas',dest='fetch_msas',action='store_true'); msa.add_argument('--no-fetch-msas',dest='fetch_msas',action='store_false'); p.set_defaults(fetch_msas=True); p.add_argument('--prepare',action='store_true',help='Prepare fixed assets only, no inference'); p.add_argument('--list',action='store_true'); p.add_argument('--warm-runs',type=int,default=1); p.add_argument('--subbatch',type=int,default=16); p.add_argument('--cuda-device',default=os.environ.get('CUDA_VISIBLE_DEVICES','0')); p.add_argument('--worker',type=Path,help=argparse.SUPPRESS); a=p.parse_args()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--device', choices=['gpu', 'npu'])
+    p.add_argument('--target', choices=[*TARGETS, 'all'], default='all')
+    p.add_argument('--asset-dir', type=Path, default=ROOT/'.alphafold/assets')
+    p.add_argument('--reuse-root', action='append', default=[])
+    p.add_argument('--dependency-build', type=Path)
+    p.add_argument('--python', type=Path)
+    legacy_msa = p.add_mutually_exclusive_group()
+    for option in ('--fetch-msas', '--no-fetch-msas'):
+        legacy_msa.add_argument(option, action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--prepare', action='store_true', help='Prepare assets and download missing weights, without inference')
+    p.add_argument('--list', action='store_true')
+    p.add_argument('--warm-runs', type=int, default=1)
+    p.add_argument('--subbatch', type=int, default=16)
+    p.add_argument('--cuda-device', default=os.environ.get('CUDA_VISIBLE_DEVICES', '0'))
+    p.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
+    a = p.parse_args()
     if a.worker: return worker(a.worker)
     if a.warm_runs<1 or a.subbatch<1: p.error('warm-runs and subbatch must be positive')
     if a.list:
@@ -205,14 +221,15 @@ def main():
     if not a.prepare and device=='npu' and sys.platform!='darwin': p.error('NPU backend is only available on Apple Silicon')
     if not a.prepare and sys.platform!='darwin' and (not a.cuda_device or ',' in a.cuda_device): p.error('Select exactly one CUDA device with --cuda-device')
     assets=a.asset_dir.expanduser().resolve(); assets.mkdir(parents=True,exist_ok=True); builds=find_builds(a.reuse_root)
-    fetch=a.fetch_msas
+    if a.fetch_msas:
+        print('--fetch-msas is superseded by the bundled datasets. No MSA request is made.', flush=True)
     keys=list(TARGETS) if target=='all' else [target]; records=[]
-    print(f'Benchmark plan: backend={device}, targets={",".join(keys)}, public_msa_fetch={fetch}, warm_runs={a.warm_runs}, prepare_only={a.prepare}',flush=True)
+    print(f'Benchmark plan: backend={device}, targets={",".join(keys)}, bundled_msas=True, warm_runs={a.warm_runs}, prepare_only={a.prepare}',flush=True)
     out=ROOT/'benchmark_results'/f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}-{device}'; out.mkdir(parents=True)
     save(out/'.alphafold-result.json', {'kind':'alphafold-results','project':str(ROOT.resolve())})
     setup_error=None; dependency=None; python=None
     try:
-        stage_weights(assets,builds)
+        stage_weights(assets, builds, allow_download=a.prepare)
         dependency=select_dependency(assets,builds,a.dependency_build) if sys.platform=='darwin' and not a.prepare else None
         python=Path(a.python or ROOT/'.alphafold/env/bin/python').expanduser().absolute()
     except Exception as exc: setup_error=exc
@@ -221,7 +238,7 @@ def main():
         name,n,*_=TARGETS[key]; print(f'Benchmark {name}: {n} aa',flush=True)
         try:
             if setup_error: raise setup_error
-            info=prepare_target(assets,key,builds,fetch)
+            info=prepare_target(assets, key)
             if a.prepare: report=dict(target=name,length=n,status='PREPARED',exit_code=0,input=info)
             else: report=run_one({'input':info,'backend':device,'assets':str(assets),'out':str(out/name),'scratch':str(ROOT/'.alphafold/cache/runs'/out.name/name),'warm_runs':a.warm_runs,'subbatch':a.subbatch,'cuda_device':a.cuda_device,'dependency_build':str(dependency) if dependency else None},python)
         except Exception as exc: traceback.print_exc(); report=dict(target=name,length=n,status='SETUP_OR_LAUNCH_ERROR',exit_code=2,error=repr(exc))
@@ -233,3 +250,5 @@ def main():
 if __name__ == '__main__': raise SystemExit(main())
 
 # 2026-12-01: Default to all targets and public MSA acquisition, remove prompts, add an explicit no-fetch override, and retain cold/warm prediction counts (lines 196, 199, 210).
+
+# 2026-12-02: Load bundled A3M datasets in all modes and allow weight downloads only in --prepare.
