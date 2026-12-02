@@ -7,18 +7,24 @@
 ```sh
 git clone https://github.com/Ashtabula/alphafold_p.git
 cd alphafold_p
-python3 run.py --prepare
 python3 run.py
 ```
 
-On a new clone, `--prepare` installs the software and provisions the model
-weights once. Reuse verified local weights with `--prepare --reuse-root PATH`
-to avoid downloading the official archive. After preparation, `python3 run.py`
-uses local inputs and runs all five fixed public benchmark targets
-(GFP/500/1000/1500/2000) without network access or prompts. The source checkout
-includes the FASTA and MSA for every target. Use `--device gpu|npu` or
-`--target gfp|500|1000|1500|2000|all` to override the platform default and test
-selection. Each target runs one cold and one warm prediction by default.
+On a new clone, `python3 run.py` automatically installs missing software,
+provisions verified model weights and runs all five fixed public benchmark targets
+(GFP/500/1000/1500/2000). Reuse verified local weights with `--reuse-root PATH`
+to avoid downloading the official archive. Repeat the same command to reuse
+validated local assets. Network access is needed only for missing installation
+assets. The source checkout includes FASTA and MSA for every target.
+macOS defaults to serial GPU then Hybrid for each target; Linux/WSL defaults
+to NVIDIA CUDA. Use `--device gpu|npu|both` (both/npu on Mac only) or
+`--target gfp|500|1000|1500|2000|all` for focused tests.
+Each target/backend runs one cold and one warm prediction by default.
+A 15-second Terminal heartbeat reports elapsed time, phase, process memory,
+system swap and observed Core ML block completions when available; native
+Main callbacks report only completed stacks, not fabricated per-layer progress.
+Results and matched GPU/Hybrid replay comparisons are written incrementally.
+`--prepare` remains an optional provision-only compatibility command.
 
 The stdlib bootstrap selects the platform before importing scientific packages.
 Preparation installs a clone-owned environment under `.alphafold/`; a mismatched

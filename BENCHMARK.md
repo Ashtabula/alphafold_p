@@ -1,12 +1,13 @@
 # Portable AlphaFold2 benchmark
 
-From a new source checkout, run `python3 run.py --prepare` once to provision
-software and model weights. Then run `python3 run.py` offline. With no options,
-the benchmark selects NPU hybrid on macOS or CUDA GPU on Linux/WSL and runs all
-five fixed public targets without prompts. Optional overrides:
+From a new source checkout, run `python3 run.py` to provision missing software
+and verified model weights and immediately benchmark. With no options,
+macOS runs GPU and Hybrid serially for each target; Linux/WSL runs CUDA GPU.
+All five fixed public targets run without prompts. Verified installations and
+weights are reused. Optional overrides:
 
 ```sh
-python3 run.py --prepare --reuse-root /path/to/verified-input-bundle
+python3 run.py --reuse-root /path/to/verified-input-bundle
 python3 run.py --device npu --target gfp
 python3 run.py --device gpu --target all
 python3 run.py --list
@@ -26,7 +27,7 @@ step. Archived GFP and T1079 use their original pinned MSA bytes. The three
 larger targets use separately pinned datasets, described by their manifests.
 Compare only identical sequence, alignment, processed-feature and weight hashes.
 
-The one-time `--prepare` command provisions a compatible interpreter and a
+The first ordinary run provisions a compatible interpreter and a
 hash-locked environment in `.alphafold/`. On Mac it builds and checks both Core
 ML bridges and runs native smokes. The compiler/SDK and NVIDIA driver remain
 external. `--install-only` validates software without downloading model weights.
@@ -34,10 +35,10 @@ external. `--install-only` validates software without downloading model weights.
 The default asset directory is `.alphafold/assets/`. `--asset-dir` chooses a
 writable external directory that uninstall preserves. `--reuse-root` accepts
 `params/params_model_3_ptm.npz` and reuses it only after hashing. If no verified
-weights are available, the explicit `--prepare` command downloads the official
-archive and checks the archive and model-member hashes separately. The ordinary
-benchmark requires the prepared environment and verified local weights. Transfer
-weights to other machines by copying bytes if your local bundle uses a symlink.
+weights are available, the launcher downloads the official archive and checks
+the archive and model-member hashes separately. Verified reusable weights are
+copied into the asset directory rather than symlinked to the source. Optional
+`--prepare` provisions without prediction; it is not required before a run.
 
 `python3 uninstall.py` removes `.alphafold/` software, interpreter, builds,
 owned downloads, caches and temporary state. It preserves `benchmark_results/`,
@@ -57,6 +58,8 @@ The primary comparison metric is `warm_prediction_s`, the median of all reported
 Each run produces `benchmark_results/<timestamp>-<id>-<device>/benchmark.csv`, `benchmark.json`, per-target `report.json`, `worker.json`, `unrelaxed.pdb`, and original stdout/stderr logs. Reports include hardware/software versions, source commit/dirty state, MSA active/actual depth, native calls/placement and reported fallback, cold/warm timing, confidence, and peak process RSS in bytes (divide by 2^30 for GiB). NVIDIA sampled process VRAM uses `nvidia-smi` at approximately one-second intervals, a sampled lower bound, not exact peak device allocation. Actual ANE utilization, internal native fallback and energy remain unmeasured. A hardware-specific power/energy measurement is needed before making efficiency claims.
 
 Actual recoverable resource errors return 75; numerical errors return 65; OS signals retain signed child return codes and map to 128+signal at the terminal. Missing assets produce exit 2; route mismatches and compiler failures are not valid performance results. `all` records each target independently and continues after failed targets; the suite returns the first nonzero status. Do not delete prior evidence or overwrite frozen input manifests.
+
+For a Mac dual-backend suite, results are under `benchmark_results/<id>-both/{gpu,npu}/<target>/`; the suite root contains the combined CSV/JSON and incremental `comparison.json`. The existing per-target replay bundle format is unchanged. Comparisons require successful routes, matching manifest identities and verified artifacts; metrics do not imply a scientific PASS. A failed target is recorded and the other targets/backends continue. Each worker emits a 15-second heartbeat and writes `progress.json` with observed progress, phase, elapsed time, RSS and system swap. The display preserves original logs and never fabricates per-layer progress for fused native stacks or CUDA. ANE utilization remains unmeasured.
 
 ## Scope
 

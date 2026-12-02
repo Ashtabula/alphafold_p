@@ -17,6 +17,7 @@ import time
 import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.benchmark_assets import ROOT, TARGETS, WEIGHTS_SHA256, STOCK_SHA256, digest, save, find_builds, select_dependency, stage_weights, prepare_target
+from scripts.benchmark_progress import Pulse, runtime_counts, backend_plan, compare_pair
 
 MODEL = 'model_3_ptm'
 
@@ -53,6 +54,8 @@ def worker(job_path):
     report = {'status': 'RUNNING', 'backend_requested': job['backend'], 'model': MODEL, 'seed': 42, 'recycles': 3, 'passes': 4, 'subbatch': job['subbatch'], 'templates': False, 'relaxation': False, 'configured_main_msa': 512, 'configured_extra_msa': 5120, 'energy_j': None, 'actual_ane_utilization': 'UNMEASURED', 'native_internal_fallback': 'UNMEASURED', 'warm_samples_s': [], 'hardware': {'platform': platform.platform(), 'machine': platform.machine(), 'cpu': command(['sysctl','-n','machdep.cpu.brand_string']) if sys.platform == 'darwin' else platform.processor()}, 'input': job['input'], 'weights_sha256': WEIGHTS_SHA256}
     runner = None; monitor = None; stop = threading.Event(); vram = []; stage = 'initialization'; code = 1
     start = time.perf_counter()
+    progress = Pulse(f"{job['input']['target']} ({job['input']['length']} aa) / {job['backend']}", output=out/'progress.json', peak=rss_bytes, counts=lambda: runtime_counts(runner))
+    progress.start()
     try:
         if sys.platform == 'darwin':
             if Path(sys.prefix).resolve() != (ROOT/'.alphafold/env').resolve(): raise RuntimeError('Use this clone managed Python environment')
@@ -96,22 +99,22 @@ def worker(job_path):
                             if len(p) == 2 and p[0] == str(os.getpid()) and p[1].isdigit(): vram.append(int(p[1]) * 1024**2)
                     stop.wait(1)
             monitor = threading.Thread(target=poll, daemon=True); monitor.start()
-        stage = 'features'; t = time.perf_counter()
+        stage = 'features'; progress.set_stage(stage); t = time.perf_counter()
         msa_dir = out/'msas'; msa_dir.mkdir(); (msa_dir/'msa.a3m').symlink_to(Path(job['input']['msa']).resolve())
         raw = pipeline.DataPipeline(use_precomputed_msas=True).process(input_fasta_path=job['input']['fasta'], msa_output_dir=str(msa_dir))
         report['raw_unique_msa_rows'] = int(raw['msa'].shape[0]); report['feature_pipeline_s'] = time.perf_counter()-t
         cfg = config.model_config(MODEL); cfg.data.eval.num_ensemble = 1
         if not (cfg.model.num_recycle == 3 and cfg.data.eval.max_msa_clusters == 512 and cfg.data.common.max_extra_msa == 5120 and not cfg.model.embeddings_and_evoformer.template.enabled): raise RuntimeError('Benchmark model configuration changed')
-        stage = 'model_loading'; t = time.perf_counter()
+        stage = 'model_loading'; progress.set_stage(stage); t = time.perf_counter()
         params = data.get_model_haiku_params(MODEL, job['assets']); runner = model.RunModel(cfg, params, subbatch_size=job['subbatch'], use_coreml=use_coreml, coreml_precision='fp16', coreml_compute_units='CPU_AND_GPU', coreml_work_dir=str(Path(job['scratch'])/'coreml_cache'), coreml_compact_main_msa=use_ane, coreml_experimental_ane_main_stack=use_ane, coreml_experimental_native_main=use_ane); del params
         if use_coreml and runner._coreml_runtime is None: raise RuntimeError('Core ML unavailable; requested backend cannot run')
         report['model_loading_s'] = time.perf_counter()-t
-        stage = 'process_features'; t = time.perf_counter(); features = runner.process_features(raw, random_seed=42); del raw
+        stage = 'process_features'; progress.set_stage(stage); t = time.perf_counter(); features = runner.process_features(raw, random_seed=42); del raw
         report['process_features_s'] = time.perf_counter()-t; report['processed_features_sha256'] = feature_digest(features, np)
         report['masks'] = {key: {'shape': list(a.shape), 'active_rows': [int(np.any(m != 0, axis=-1).sum()) for m in a.reshape((-1, *a.shape[-2:]))]} for key in ('msa_mask','extra_msa_mask') for a in [np.asarray(features[key])]}
         report['main_msa_depth'] = report['masks']['msa_mask']['shape'][-2]; report['extra_msa_depth'] = report['masks']['extra_msa_mask']['shape'][-2]
         if mac:
-            stage = 'replay_export'; t = time.perf_counter()
+            stage = 'replay_export'; progress.set_stage(stage); t = time.perf_counter()
             from scripts.cross_platform_replay import export_input, export_prediction
             replay_dir = out/'replay_bundle'; export_input(replay_dir, features, runner.config, report, ROOT)
             report['replay_bundle'] = 'replay_bundle'; report['replay_input_export_s'] = time.perf_counter()-t
@@ -119,7 +122,10 @@ def worker(job_path):
         stage = 'prediction'; prediction_records = []; previous_calls = 0
         for i in range(job['warm_runs']+1):
             print(f"{job['input']['target']}: {'cold (compile included)' if i == 0 else 'warm '+str(i)}", flush=True)
+            progress.set_stage('cold' if i == 0 else f'warm {i}/{job["warm_runs"]}', prediction=True)
             t = time.perf_counter(); pred = runner.predict(features, random_seed=42); elapsed = time.perf_counter()-t
+            progress.set_stage('saving prediction')
+            print(f"{job['input']['target']} / {job['backend']} prediction {i}: {elapsed:.3f} s", flush=True)
             # RunModel.predict synchronizes all JAX output leaves before returning.
             if i == 0: report['cold_prediction_and_compile_s'] = elapsed
             else: report['warm_samples_s'].append(elapsed)
@@ -147,7 +153,7 @@ def worker(job_path):
             placement = [m.get('rank1_7_of_7_ne_preference', False) for s in specs for m in (s.get('preparation') or {}).get('models', []) if m.get('stage') == 'msa']
             report['static_ne_7_of_7'] = bool(placement) and all(placement)
             fallback = fallback or not report['static_ne_7_of_7'] or not main.get('native_loop') or main.get('executed_layers') != 192*(job['warm_runs']+1) or any(p['native_calls'] != 4 for p in prediction_records)
-        stage = 'close'; runner.close(); runner = None
+        stage = 'close'; progress.set_stage(stage); runner.close(); runner = None
         report['status'] = 'ROUTE_MISMATCH' if fallback else 'PASS'; code = 1 if fallback else 0
     except Exception as exc:
         traceback.print_exc(); report.update(status='FAIL', error=repr(exc), failed_stage=stage)
@@ -156,6 +162,7 @@ def worker(job_path):
         elif isinstance(exc, MemoryError) or any(s in str(exc).lower() for s in ('out of memory','failed to allocate','cannot allocate memory','insufficient memory','std::bad_alloc','resource_exhausted')):
             code = 75; report.update(status='RESOURCE_ERROR', diagnostic=getattr(exc,'diagnostic',{'error':'INSUFFICIENT_RESOURCES','cause':repr(exc),'stage':stage}))
     finally:
+        progress.close()
         if runner is not None:
             try: runner.close()
             except Exception as exc: report['close_error'] = repr(exc); code = code or 1
@@ -202,7 +209,7 @@ def write_results(out, records):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--device', choices=['gpu', 'npu'])
+    p.add_argument('--device', choices=['gpu', 'npu', 'both'])
     p.add_argument('--target', choices=[*TARGETS, 'all'], default='all')
     p.add_argument('--asset-dir', type=Path, default=ROOT/'.alphafold/assets')
     p.add_argument('--reuse-root', action='append', default=[])
@@ -223,36 +230,47 @@ def main():
     if a.list:
         for key,(name,n,*_) in TARGETS.items(): print(f'{key}: {name} ({n} aa)')
         return 0
-    device=a.device or ('npu' if sys.platform=='darwin' else 'gpu')
+    device=a.device or ('both' if sys.platform=='darwin' else 'gpu')
     target=a.target
-    if device not in ('gpu','npu') or target not in (*TARGETS,'all'): p.error('Invalid backend or target')
-    if not a.prepare and device=='npu' and sys.platform!='darwin': p.error('NPU backend is only available on Apple Silicon')
+    if device not in ('gpu','npu','both') or target not in (*TARGETS,'all'): p.error('Invalid backend or target')
+    if device in ('npu','both') and sys.platform!='darwin': p.error('NPU backend is only available on Apple Silicon')
     if not a.prepare and sys.platform!='darwin' and (not a.cuda_device or ',' in a.cuda_device): p.error('Select exactly one CUDA device with --cuda-device')
     assets=a.asset_dir.expanduser().resolve(); assets.mkdir(parents=True,exist_ok=True); builds=find_builds(a.reuse_root)
     if a.fetch_msas:
         print('--fetch-msas is superseded by the bundled datasets. No MSA request is made.', flush=True)
-    keys=list(TARGETS) if target=='all' else [target]; records=[]
+    keys=list(TARGETS) if target=='all' else [target]; records=[]; comparisons=[]
+    backends=backend_plan(device, sys.platform, a.prepare)
     print(f'Benchmark plan: backend={device}, targets={",".join(keys)}, bundled_msas=True, warm_runs={a.warm_runs}, prepare_only={a.prepare}',flush=True)
     out=ROOT/'benchmark_results'/f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}-{device}'; out.mkdir(parents=True)
     save(out/'.alphafold-result.json', {'kind':'alphafold-results','project':str(ROOT.resolve())})
     setup_error=None; dependency=None; python=None
     try:
-        stage_weights(assets, builds, allow_download=a.prepare)
+        with Pulse('Model weights / asset verification'):
+            stage_weights(assets, builds, allow_download=True)
         dependency=select_dependency(assets,builds,a.dependency_build) if sys.platform=='darwin' and not a.prepare else None
         python=Path(a.python or ROOT/'.alphafold/env/bin/python').expanduser().absolute()
     except Exception as exc: setup_error=exc
     commit=command(['git','-C',str(ROOT),'rev-parse','HEAD']); dirty=command(['git','-C',str(ROOT),'status','--porcelain'])
+    total=len(keys)*len(backends)
     for key in keys:
-        name,n,*_=TARGETS[key]; print(f'Benchmark {name}: {n} aa',flush=True)
-        try:
-            if setup_error: raise setup_error
-            info=prepare_target(assets, key)
-            if a.prepare: report=dict(target=name,length=n,status='PREPARED',exit_code=0,input=info)
-            else: report=run_one({'input':info,'backend':device,'assets':str(assets),'out':str(out/name),'scratch':str(ROOT/'.alphafold/cache/runs'/out.name/name),'warm_runs':a.warm_runs,'subbatch':a.subbatch,'cuda_device':a.cuda_device,'dependency_build':str(dependency) if dependency else None},python)
-        except Exception as exc: traceback.print_exc(); report=dict(target=name,length=n,status='SETUP_OR_LAUNCH_ERROR',exit_code=2,error=repr(exc))
-        report.update(source_commit=commit,source_dirty=dirty,backend_requested=device); records.append(report); write_results(out,records)
-        print(name,report['status'],'warm_s=',report.get('warm_prediction_s'),'exit=',report['exit_code'],flush=True)
-    print('Results:',out/'benchmark.csv',flush=True); return next((r['exit_code'] for r in records if r['exit_code']),0)
+        name,n,*_=TARGETS[key]; pair={}
+        for backend in backends:
+            print(f'[{len(records)}/{total} finished] Benchmark {name}: {n} aa / {backend}',flush=True)
+            target_out=out/backend/name if device=='both' and not a.prepare else out/name
+            try:
+                if setup_error: raise setup_error
+                info=prepare_target(assets, key)
+                if a.prepare: report=dict(target=name,length=n,status='PREPARED',exit_code=0,input=info)
+                else: report=run_one({'input':info,'backend':backend,'assets':str(assets),'out':str(target_out),'scratch':str(ROOT/'.alphafold/cache/runs'/out.name/backend/name),'warm_runs':a.warm_runs,'subbatch':a.subbatch,'cuda_device':a.cuda_device,'dependency_build':str(dependency) if dependency else None},python)
+            except Exception as exc: traceback.print_exc(); report=dict(target=name,length=n,status='SETUP_OR_LAUNCH_ERROR',exit_code=2,error=repr(exc))
+            report.update(source_commit=commit,source_dirty=dirty,backend_requested=backend); records.append(report); pair[backend]=report; write_results(out,records)
+            print(f'[{len(records)}/{total} finished]',name,backend,report['status'],'warm_s=',report.get('warm_prediction_s'),'exit=',report['exit_code'],flush=True)
+        if device=='both' and not a.prepare:
+            comparison=compare_pair(name,pair['gpu'],pair['npu']); comparisons.append(comparison); save(out/'comparison.json',comparisons)
+            print('GPU/Hybrid comparison:',json.dumps(comparison,sort_keys=True),flush=True)
+    print('Results:',out/'benchmark.csv',flush=True)
+    code=next((r['exit_code'] for r in records if r['exit_code']),0)
+    return code or int(any(c['status']!='COMPUTED' for c in comparisons))
 
 
 if __name__ == '__main__': raise SystemExit(main())
@@ -262,3 +280,5 @@ if __name__ == '__main__': raise SystemExit(main())
 # 2026-12-02: Load bundled A3M datasets in all modes and allow weight downloads only in --prepare.
 
 # 2026-12-02: Export exact processed features, effective model config, input/weight digests, and cold/last-warm raw predictions on Mac. Export is outside timed prediction calls; preserve all original model settings, failure handling and PDB output.
+
+# 2026-12-02: Serial per-target GPU/Hybrid suite, auto-provision weights, live worker heartbeat/observed Core ML block counts, immediate per-prediction artifacts, paired hash-verified replay comparisons and aggregate error status. Existing prediction settings and timing boundaries preserved.

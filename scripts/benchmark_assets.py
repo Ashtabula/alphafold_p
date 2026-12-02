@@ -1,4 +1,4 @@
-"""Verify bundled benchmark inputs and provision weights only on request."""
+"""Verify bundled benchmark inputs and provision missing verified weights."""
 import gzip
 import hashlib
 import json
@@ -120,9 +120,11 @@ def stage_weights(assets, builds, *, allow_download=False):
     for build in builds:
         for candidate in (build/'gfp_inputs/params/params_model_3_ptm.npz', build/'params/params_model_3_ptm.npz'):
             if candidate.is_file() and digest(candidate) == WEIGHTS_SHA256:
-                path.parent.mkdir(parents=True, exist_ok=True); path.symlink_to(candidate.resolve()); return path
+                path.parent.mkdir(parents=True, exist_ok=True); pending=path.with_suffix('.partial'); shutil.copyfile(candidate.resolve(), pending)
+                if digest(pending) != WEIGHTS_SHA256: raise ValueError('Copied model weights SHA256 mismatch')
+                pending.replace(path); return path
     if not allow_download:
-        raise FileNotFoundError('Verified model weights are missing. Run python3 run.py --prepare once or pass --reuse-root with verified weights.')
+        raise FileNotFoundError('Verified model weights are missing; allow verified provisioning or supply --reuse-root.')
     # Official archive identity and model-member identity are distinct pins.
     from scripts.managed_install import download
     downloads = assets/'downloads'; downloads.mkdir(exist_ok=True)
@@ -194,3 +196,5 @@ def prepare_target(assets, key):
 # Benchmark input staging: bundled FASTA and A3M, verified before local extraction.
 # Upstream: the portable benchmark frontend and its fixed public target profiles.
 # Environment: Python 3.12 macOS arm64 / Python 3.11 Linux x86_64. Updated 2026-12-02 EST.
+
+# 2026-12-02: Verified reused weights are copied atomically rather than symlinked to an external source.

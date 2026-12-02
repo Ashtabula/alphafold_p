@@ -26,29 +26,28 @@ def main():
         if action == 'install': sys.argv.insert(1, '--install-only')
     from scripts.managed_install import ensure, host_key, installation_lock, isolated_env
     p = argparse.ArgumentParser(description=__doc__, add_help=False)
-    p.add_argument('--device', choices=('gpu', 'npu'))
+    p.add_argument('--device', choices=('gpu', 'npu', 'both'))
     p.add_argument('--install-only', action='store_true')
     p.add_argument('--managed-python', action='store_true')
     p.add_argument('--prepare', action='store_true')
     args, rest = p.parse_known_args()
     if any(x in rest for x in ('--help','-h','--list')):
         print(__doc__)
-        print('python3 run.py [--device gpu|npu] [--target gfp|500|1000|1500|2000|all]')
-        print('Default: all five targets; macOS NPU hybrid / Linux CUDA GPU; bundled MSAs')
-        print('--prepare provisions software and weights. --install-only provisions software only.')
+        print('python3 run.py [--device gpu|npu|both] [--target gfp|500|1000|1500|2000|all]')
+        print('Default: auto-provision; all five targets; macOS GPU + Hybrid serially / Linux CUDA GPU; bundled MSAs')
+        print('No prepare step required. Optional --prepare provisions without inference; --install-only provisions software only.')
         print('--managed-python --asset-dir PATH --reuse-root PATH --warm-runs N')
         print('Targets: GFP238, T1079/505, T1061/949, P11388/1531, T1044/2180')
         return 0
     key = host_key()
-    default = 'npu' if key.startswith('Darwin') else 'gpu'
+    default = 'both' if key.startswith('Darwin') else 'gpu'
     device = args.device or default
-    if device not in ('gpu','npu') or device == 'npu' and not key.startswith('Darwin'):
+    if device not in ('gpu','npu','both') or device in ('npu','both') and not key.startswith('Darwin'):
         raise ValueError('NPU requires Apple Silicon macOS; Linux/WSL requires NVIDIA CUDA')
     with installation_lock(ROOT) as lock_fd:
-        installed = ROOT/'.alphafold/installation.json'
-        if not (args.install_only or args.prepare or installed.is_file()):
-            raise FileNotFoundError('Local benchmark installation is missing. Run python3 run.py --prepare once.')
-        python = ensure(ROOT, device, force_managed=args.managed_python, lock_fd=lock_fd)
+        from scripts.benchmark_progress import Pulse
+        with Pulse('Installation / verification'):
+            python = ensure(ROOT, 'npu' if device == 'both' else device, force_managed=args.managed_python, lock_fd=lock_fd)
         if args.install_only:
             return 0
         if args.prepare:
@@ -71,3 +70,5 @@ if __name__ == '__main__':
 # 2026-12-01: Use automatic platform backend selection and announce default benchmark; preserve installation, locking and exit contracts (lines 36, 42, 49).
 
 # 2026-12-02: Separate explicit software/weight provisioning from offline benchmark dispatch.
+
+# 2026-12-02: One-command automatic provisioning (main); default serial GPU + Hybrid on Mac; explicit backend and prepare/install-only compatibility; installation heartbeat. Linux remains CUDA-only.
