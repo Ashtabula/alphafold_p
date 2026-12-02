@@ -65,3 +65,42 @@ biological acceptance. Actual root-workflow GFP NPU/GPU comparison, remote
 fresh-clone installation/run/uninstall, and NVIDIA runtime results must be
 reported separately when performed. Historical timings are not results for a
 new dependency lock, dataset profile or environment.
+
+## Cross-platform replay (Mac, A100, T4)
+
+Mac benchmark runs now export a per-target `replay_bundle/` before prediction:
+`processed_features.npz`, `model_config.json`, and a hash-bound `manifest.json`.
+Completed cold and last warm predictions additionally export `prediction_cold.npz`
+and `prediction_warm.npz` (unrounded atom positions, masks, residue identities,
+pLDDT, PAE and pTM). Exports are outside measured prediction time and can add
+substantial disk/time overhead. Failed predictions can retain an input-only bundle.
+Keep the original parent `report.json` with each bundle for Mac timing and route
+verification. Historical results lacking arrays cannot be reconstructed from
+their hashes or PDB alone.
+
+Copy a completed Mac benchmark run to a Drive data folder. Open the canonical
+[AlphaFold_CUDA_Replay notebook](notebooks/AlphaFold_CUDA_Replay.ipynb), select an
+A100 or T4 Colab runtime, set the input path and run it. If a private source
+checkout is required, supply the read-only GitHub token using Colab Secrets
+(`GITHUB_TOKEN`); never put credentials in notebook code. The notebook uses the
+project's Linux dependency provisioning and pinned official AlphaFold2 source
+(`c77e5d2a8961d1a353632c462914ff0a32a950f6`), verifies the weight and exact
+processed feature hashes, and calls stock `RunModel.predict` directly without
+MSA search or feature preprocessing. It records actual CUDA device, software
+versions, cold and warm prediction times and reuses only hash-verified matching
+GPU references. Run it separately on the other GPU type to accumulate A100/T4
+comparisons. Colab does not guarantee either GPU's availability or sufficient
+memory; failed targets retain logs and are not counted as valid timings.
+
+The comparison output includes C-alpha Kabsch RMSD, name-matched all-atom RMSD
+under the C-alpha alignment (not symmetry corrected), TM-align scores if
+tmtools is available, C-alpha lDDT, per-residue pLDDT errors, PAE errors, pTM
+difference and timing ratios. The notebook additionally compares matching
+A100/T4 reference results directly, without repeating inference. Input,
+model, seed and timing protocol identity are checked; environment differences
+are disclosed. No Amber relaxation is used. The GPU reference is a numerical
+comparison, not an experimental structural ground truth.
+
+This addition has source/readback verification; physical Mac and Colab A100/T4
+execution and cross-platform numerical acceptance require separate runtime
+evidence.
