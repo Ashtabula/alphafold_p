@@ -28,6 +28,9 @@ def bridge_build_root():
       Path(__file__).resolve().parents[2] / 'direct_run.json')).expanduser().resolve()
   if configured:
     return configured
+  managed = Path(__file__).resolve().parents[2] / '.alphafold/bridge'
+  if managed.exists():
+    return str(managed)
   if config.is_file():
     from scripts.direct_config import load_config
     return load_config()['dependency_build']
@@ -35,6 +38,10 @@ def bridge_build_root():
 
 
 def _native_main_bridge_hash(build):
+  if (Path(build) / 'activation.json').exists():
+    from scripts.local_bridge_activation import verify_install
+    package = verify_install(build, 'native')
+    return hashlib.sha256((package / 'libcoremlpython.so').read_bytes()).hexdigest()
   receipt = Path(build).resolve() / 'cleanroom/bridge/activation-gate.json'
   if not receipt.exists():
     return NATIVE_MAIN_BRIDGE_SHA256
@@ -59,7 +66,8 @@ def native_main_available(ct):
   if not build:
     return False
   binary = Path(ct.__file__).resolve().parent / 'libcoremlpython.so'
-  expected = (Path(build).resolve() / 'native-main/site/coremltools/libcoremlpython.so').resolve()
+  managed = (Path(build) / 'activation.json').exists()
+  expected = (Path(build).resolve() / ('native/site/coremltools/libcoremlpython.so' if managed else 'native-main/site/coremltools/libcoremlpython.so')).resolve()
   if binary != expected or not binary.is_file():
     return False
   if hashlib.sha256(binary.read_bytes()).hexdigest() != _native_main_bridge_hash(build):
@@ -93,7 +101,11 @@ def enable_native_fp16_bridge(build, *, native_main=False):
   import sys
   if 'coremltools' in sys.modules:
     raise RuntimeError('Select the experimental binding before importing Core ML')
-  site = Path(build).resolve() / ('native-main/site' if native_main else 'parity-c5-fp16-bridge/site')
+  if native_main and (Path(build) / 'activation.json').exists():
+    from scripts.local_bridge_activation import verify_install
+    site = verify_install(build, 'native').parent
+  else:
+    site = Path(build).resolve() / ('native-main/site' if native_main else 'parity-c5-fp16-bridge/site')
   expected_hash = _native_main_bridge_hash(build) if native_main else FP16_BRIDGE_SHA256
   binary = site / 'coremltools/libcoremlpython.so'
   if not binary.is_file():

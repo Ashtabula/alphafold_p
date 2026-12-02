@@ -429,6 +429,14 @@ def load_stereo_chemical_props() -> Tuple[
   stereo_chemical_props_path = os.path.join(
       os.path.dirname(os.path.abspath(__file__)), 'stereo_chemical_props.txt'
   )
+  managed_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+      os.path.abspath(__file__)))), '.alphafold', 'assets', 'stereo_chemical_props.txt')
+  if os.path.isfile(managed_path):
+    import hashlib
+    with open(managed_path, 'rb') as managed_file:
+      if hashlib.sha256(managed_file.read()).hexdigest() != '24510899eeb49167cffedec8fa45363a4d08279c0c637a403b452f7d0ac09451':
+        raise ValueError('Managed chemistry asset integrity mismatch')
+    stereo_chemical_props_path = managed_path
   with open(stereo_chemical_props_path, 'rt') as f:
     stereo_chemical_props = f.read()
   lines_iter = iter(stereo_chemical_props.splitlines())

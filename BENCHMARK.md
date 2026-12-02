@@ -13,9 +13,46 @@ No Loop session, runner ID or historical build path is needed on the command lin
 
 ## Assets and first run
 
-The source clone does not contain weights or installed native binaries. The launcher reuses the previous verified Mac installation and scientific assets if they are found in the known sibling historical workspace layout or an explicitly provided `--reuse-root`. It records the selected read-only dependency build in `assets/installation.json`. It does not rebuild, reinstall or alter that installation. If discovery is unavailable, use `--dependency-build` once; the original validated bridge receipts are path-bound and must remain intact. On CUDA use a compatible installed AlphaFold/JAX environment, optionally `--python /path/to/venv/bin/python`. No CUDA installation is performed by this launcher.
+The source clone contains no weights, interpreter or installed native binary.
+`run.py` provisions a compatible interpreter and hash-locked environment in
+`.alphafold/`, builds both Core ML bridges from pinned source/patch inputs on
+Mac, checks their source/build/binary/wrapper integrity, and runs real native
+smokes. Existing system Python is only a read-only base when compatible; a
+mismatched caller acquires the pinned portable distribution. Explicit package,
+compiler and pip scratch paths are clone-local. The compiler/SDK and NVIDIA
+driver remain external. Installation and uninstall hold a clone-specific lock
+through child execution. `python3 run.py --install-only` validates software
+without downloading the large parameter archive. CUDA runtime acceptance is
+not claimed without an actual NVIDIA run.
 
-The stable bundle is `assets/` (or `--asset-dir`, or `ALPHAFOLD_ASSET_ROOT`). It contains `params/params_model_3_ptm.npz` and `targets/<accession>/target.fasta`, `msa.a3m`, and `manifest.json`. Existing verified data are reused; the launcher validates sequence identity, weight hash, MSA query and aligned width. GFP and T1079 must use their previously accepted exact MSA SHA256 hashes; missing originals are an explicit error, not replaced by a different alignment. The other targets may be acquired once via the public sequence sources and ColabFold MMseqs2 API with `--fetch-msas` (or by accepting the interactive prompt). Successful MSA bytes and hashes are then frozen. Existing manifests are never silently rewritten. `--prepare --target all --fetch-msas` prepares inputs without running inference. If an acquisition or weight lookup fails, provide the original verified assets. The launcher intentionally does not redownload the multi-gigabyte weights archive. Transfer the *same* frozen bundle to other machines; dereference weight symlinks when copying it. Do not regenerate independent alignments for different GPUs.
+The default asset bundle is `.alphafold/assets/`. An explicit `--asset-dir`
+selects a writable bundle outside installer ownership; uninstall preserves it.
+`--reuse-root /path/to/bundle` imports existing verified inputs read-only
+(weights may be linked, alignments are copied). Bundles contain
+`params/params_model_3_ptm.npz` and `targets/<accession>/target.fasta`, `msa.a3m`
+and `manifest.json`. Missing weights trigger the official parameter archive
+download, verified against its archive hash before bounded member extraction
+and verification of the distinct required model hash. Partial downloads remain
+for retries; exact verified local weights avoid the large download. Chemistry
+data are acquired from a fixed revision with the original required hash.
+
+Historical GFP and T1079 MSA hashes remain pinned. If those bytes cannot be
+imported, `--fetch-msas` (or interactive consent) explicitly permits a newly
+acquired public ColabFold dataset. Its date/service/ticket/archive hash and
+frozen alignment hash are recorded separately; it must not be compared as the
+historical dataset. Without consent, missing alignments are an error. No private
+sequence is submitted: this launcher uses only the five fixed public targets.
+`--prepare --target all --fetch-msas` prepares inputs without inference after
+software installation. Transfer the same frozen bundle to CUDA machines,
+dereferencing weight links when copying. Compare only identical sequence,
+alignment, processed-feature and weight hashes.
+
+`python3 uninstall.py` removes `.alphafold/` software, interpreter, builds,
+owned downloads, caches and temporary state. It preserves `benchmark_results/`,
+external assets, source and Git metadata. Use `--dry-run` for paths/sizes or
+`--purge-results` to additionally remove only marked results from this clone.
+Corrupt ownership or unsafe symlinks cause refusal, and active use blocks
+uninstall. OS-managed Core ML caches are disclosed and remain untouched.
 
 The fixed targets are GFP (238 aa; prior validated sequence), CASP14 T1079 (505 aa), T1061 (949 aa, monomer chain only), UniProt canonical P11388 TOP2A (1531 aa), and CASP14 T1044 (2180 aa). These are size-bucket representatives, not a claim that DeepMind's published timing table used these exact proteins. Sources: https://predictioncenter.org/casp14/targetlist.cgi and https://www.uniprot.org/uniprotkb/P11388. Exact lengths and hashes are in `scripts/benchmark_assets.py`.
 
@@ -31,4 +68,8 @@ Actual recoverable resource errors return 75; numerical errors return 65; OS sig
 
 ## Scope
 
-This is an additive benchmark frontend. The previously accepted production inference core is unchanged. Host-specific dependency installation, A3M acquisition, and actual Mac/RTX/A100 inference still require verification on those devices; passing the frontend's unit tests alone is not proof of hardware success.
+The installer lifecycle and small native smoke tests are separate from full
+biological acceptance. Actual root-workflow GFP NPU/GPU comparison, remote
+fresh-clone installation/run/uninstall, and NVIDIA runtime results must be
+reported separately when performed. Historical timings are not results for a
+new dependency lock, dataset profile or environment.

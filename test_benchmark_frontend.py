@@ -1,11 +1,20 @@
 """Standard-library frontend tests (no accelerator or model weights needed)."""
 import csv
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
+import tarfile
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-import run
+from scripts import benchmark_runner as run
 from scripts import benchmark_assets as assets
 
 
@@ -43,6 +52,113 @@ class FrontendTests(unittest.TestCase):
             run.write_results(p,rec); self.assertEqual(json.loads((p/'benchmark.json').read_text()),rec)
             with (p/'benchmark.csv').open() as f: rows=list(csv.DictReader(f))
             self.assertEqual(rows[0]['msa_sha256'],'a'); self.assertEqual(rows[1]['exit_code'],'75')
+
+    def test_selected_verified_weight_member_and_tampering(self):
+        # Small controlled archive tests extraction, not official download success.
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); (root/'downloads').mkdir()
+            payload=b'controlled model member fixture'
+            archive=root/'downloads/alphafold_params_2022-12-06.tar'
+            with tarfile.open(archive,'w') as tar:
+                member=tarfile.TarInfo('params_model_3_ptm.npz'); member.size=len(payload)
+                tar.addfile(member,io.BytesIO(payload))
+            with patch('scripts.managed_install.download') as download, patch.object(assets,'WEIGHTS_SHA256',hashlib.sha256(payload).hexdigest()):
+                target=assets.stage_weights(root,[])
+                self.assertEqual(target.read_bytes(),payload)
+                self.assertEqual(download.call_count,1)
+                self.assertEqual(assets.stage_weights(root,[]),target)
+                self.assertEqual(download.call_count,1)
+                target.write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError,'weights SHA256 mismatch'):
+                    assets.stage_weights(root,[])
+
+    def test_missing_and_fresh_public_dataset_profiles(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with self.assertRaisesRegex(FileNotFoundError,'missing homolog MSA'):
+                assets.prepare_target(root,'gfp',[],False)
+            def acquired(directory,seq):
+                (directory/'msa.a3m').write_text('>q\n'+seq+'\n>h\n'+seq+'\n')
+                return dict(source='controlled service fixture',ticket='fixture',mode='env')
+            with patch.object(assets,'public_msa',side_effect=acquired) as acquire:
+                manifest=assets.prepare_target(root,'gfp',[],True)
+                self.assertTrue(manifest['dataset_profile'].startswith('public-colabfold-env-'))
+                self.assertFalse(manifest['historical_msa_match'])
+                self.assertEqual(assets.prepare_target(root,'gfp',[],True),manifest)
+                self.assertEqual(acquire.call_count,1)
+                (root/'targets/GFP/msa.a3m').unlink()
+                with self.assertRaisesRegex(FileNotFoundError,'frozen MSA missing'):
+                    assets.prepare_target(root,'gfp',[],True)
+
+    def test_cuda_lock_requires_gpu_runtime_and_pinned_hashes(self):
+        root=Path(__file__).resolve().parent
+        entries=(root/'scripts/requirements-Linux-x86_64.lock').read_text().splitlines()
+        packages={line.split('==')[0].lower().replace('_','-'):line for line in entries if line and not line.startswith('#')}
+        for name in ('jax','jaxlib','jax-cuda12-plugin','jax-cuda12-pjrt','nvidia-cublas-cu12','nvidia-cudnn-cu12','tensorflow-cpu','numpy'):
+            self.assertIn(name,packages)
+        for line in packages.values():
+            self.assertIn('==',line)
+            self.assertRegex(line,r'--hash=sha256:[0-9a-f]{64}')
+        self.assertIn('jax==0.4.38',packages['jax'])
+        self.assertIn('numpy==1.26.4',packages['numpy'])
+        self.assertIn("jax.default_backend() != 'gpu'",(root/'scripts/installation_smoke.py').read_text())
+
+    def test_worker_temp_aliases_share_owned_directory(self):
+        from scripts import direct_process
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/'GFP'
+            execution=dict(returncode=2,signal=None,target_exit_verified=True,streams_closed=True)
+            def supervise(argv,root,env,output,**kwargs):
+                self.assertEqual(env['TMPDIR'],env['TMP'])
+                self.assertEqual(env['TMPDIR'],env['TEMP'])
+                self.assertTrue(Path(env['TMPDIR']).is_dir())
+                for name in ('stderr.log','stdout.log'): (output/name).write_text('')
+                return execution
+            with patch.object(direct_process,'supervise',side_effect=supervise):
+                result=run.run_one(dict(out=str(out),input=dict(target='GFP',length=238),dependency_build=None),'/unused/python')
+            self.assertEqual(result['exit_code'],2)
+
+    def test_actual_root_preserves_child_exit_contracts(self):
+        # These are synthetic subprocess contracts, never real OOM evidence.
+        root=Path(__file__).resolve().parent
+        scratch=root/'.loop/runtime/root-contracts'; scratch.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch,prefix='root with spaces ') as d:
+            candidate=Path(d); (candidate/'scripts').mkdir()
+            (candidate/'run.py').write_bytes((root/'run.py').read_bytes())
+            (candidate/'scripts/managed_install.py').write_text(
+                'import contextlib, os, sys\n'
+                'def ensure(*args,**kwargs): return sys.executable\n'
+                'def host_key(): return "Darwin-arm64"\n'
+                '@contextlib.contextmanager\n'
+                'def installation_lock(root):\n'
+                '    with (root/"run.py").open("rb") as f: yield f.fileno()\n'
+                'def isolated_env(managed): return os.environ.copy()\n')
+            for code in (0,2,65,75,'signal'):
+                (candidate/'scripts/benchmark_runner.py').write_text(
+                    'import os,signal\nos.write(1,b"child stdout\\n")\nos.write(2,b"child stderr\\n")\n'+
+                    ('signal.raise_signal(signal.SIGTERM)\n' if code=='signal' else 'raise SystemExit(%s)\n' % code))
+                result=subprocess.run([sys.executable,str(candidate/'run.py'),'--device','gpu'],capture_output=True,timeout=10)
+                self.assertEqual(result.returncode,143 if code=='signal' else code)
+                self.assertIn(b'child stdout',result.stdout); self.assertIn(b'child stderr',result.stderr)
+
+    def test_native_progress_is_forwarded_before_exit(self):
+        from scripts.direct_process import supervise
+        scratch=Path(__file__).resolve().parent/'.loop/runtime/stream-contracts'; scratch.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            out=Path(d); script=out/'progress.py'
+            script.write_text('import time\nprint("ready",flush=True)\ntime.sleep(1)\n')
+            result=[]
+            def run(): result.append(supervise([sys.executable,str(script)],out,os.environ.copy(),out))
+            with patch.object(sys,'stdout',SimpleNamespace(buffer=io.BytesIO())),patch.object(sys,'stderr',SimpleNamespace(buffer=io.BytesIO())):
+                child=threading.Thread(target=run); child.start()
+                deadline=time.monotonic()+3
+                while time.monotonic()<deadline and child.is_alive():
+                    if (out/'stdout.log').exists() and (out/'stdout.log').stat().st_size: break
+                    time.sleep(.01)
+                forwarded_while_running=child.is_alive() and (out/'stdout.log').read_bytes()==b'ready\n'
+                child.join(5)
+            self.assertTrue(forwarded_while_running)
+            self.assertFalse(child.is_alive()); self.assertTrue(result[0]['streams_closed'])
 
 
 if __name__ == '__main__': unittest.main()

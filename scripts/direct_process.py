@@ -13,7 +13,9 @@ import time
 def _copy(source, log, destination):
   with source:
     while True:
-      block = source.read(65536)
+      # BufferedReader.read waits for the entire request or EOF; read1 forwards
+      # each available native write while long predictions are still running.
+      block = source.read1(65536)
       if not block:
         break
       log.write(block)
@@ -95,11 +97,11 @@ def failure_status(code):
   return {75: 'NOT_RUN_CAPACITY', 65: 'FAIL_NUMERICAL_RANGE'}.get(code, 'FAIL')
 
 
-def supervise(argv, cwd, env, directory):
+def supervise(argv, cwd, env, directory, *, pass_fds=()):
   """Wait for the actual child and drain both pipes before returning."""
   with open(Path(directory)/'stdout.log', 'wb') as out, open(Path(directory)/'stderr.log', 'wb') as err:
     process = subprocess.Popen(argv, cwd=cwd, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
     threads = [threading.Thread(target=_copy, args=(pipe, log, destination))
         for pipe, log, destination in (
             (process.stdout, out, sys.stdout.buffer),

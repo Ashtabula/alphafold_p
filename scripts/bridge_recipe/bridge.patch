@@ -1,0 +1,80 @@
+--- upstream/coremlpython/CoreMLPythonArray.mm
++++ cleanroom/coremlpython/CoreMLPythonArray.mm
+@@ -21,7 +21,9 @@
+         return MLMultiArrayDataTypeInt8;
+     }
+ #endif
+-    else if(kind == 'f' && itemsize == 4) {
++    else if(kind == 'f' && itemsize == 2) {
++        return MLMultiArrayDataTypeFloat16;
++    } else if(kind == 'f' && itemsize == 4) {
+         return MLMultiArrayDataTypeFloat32;
+     } else if( (kind == 'f' || kind == 'd') && itemsize == 8) {
+         return MLMultiArrayDataTypeDouble;
+@@ -65,4 +67,15 @@
+     return self;
+ }
+ 
++- (void)dealloc {
++    // Core ML may release the multi-array on one of its private queues. Clear
++    // the Python owner while holding the GIL so py::array does not decrement
++    // its reference count from a non-Python thread.
++    py::handle array = m_array.release();
++    if (array) {
++        py::gil_scoped_acquire gil;
++        array.dec_ref();
++    }
++}
++
+ @end
+--- upstream/coremlpython/CoreMLPythonUtils.mm
++++ cleanroom/coremlpython/CoreMLPythonUtils.mm
+@@ -429,8 +429,9 @@
+     switch (type) {
+         case MLMultiArrayDataTypeInt32:
+             return sizeof(int32_t);
++        case MLMultiArrayDataTypeFloat16:
++            return sizeof(uint16_t);
+         case MLMultiArrayDataTypeFloat32:
+-        case MLMultiArrayDataTypeFloat16:
+             return sizeof(float);
+         case MLMultiArrayDataTypeDouble:
+             return sizeof(double);
+@@ -445,12 +446,6 @@
+         return py::none();
+     }
+     MLMultiArrayDataType type = value.dataType;
+-    if (type == MLMultiArrayDataTypeFloat16) {
+-        // Cast to fp32 because py:array doesn't support fp16.
+-        // TODO: rdar://92239209 : return np.float16 instead of np.float32 when multiarray type is Float16
+-        value = [MLMultiArray multiArrayByConcatenatingMultiArrays:@[value] alongAxis:0 dataType:MLMultiArrayDataTypeFloat32];
+-        type = value.dataType;
+-    }
+ 
+     std::vector<size_t> shape = Utils::convertNSArrayToCpp(value.shape);
+     std::vector<size_t> strides = Utils::convertNSArrayToCpp(value.strides);
+@@ -470,6 +465,9 @@
+ #endif
+             case MLMultiArrayDataTypeInt32:
+                 array = py::array(shape, strides, reinterpret_cast<const int32_t *>(bytes));
++                break;
++            case MLMultiArrayDataTypeFloat16:
++                array = py::array(py::dtype("float16"), shape, strides, bytes);
+                 break;
+             case MLMultiArrayDataTypeFloat32:
+                 array = py::array(shape, strides, reinterpret_cast<const float *>(bytes));
+--- upstream/coremlpython/CoreMLPython.mm
++++ cleanroom/coremlpython/CoreMLPython.mm
+@@ -1060,9 +1060,12 @@
+  *
+  */
+ 
++#include "NativeMainStack.inc"
++
+ PYBIND11_PLUGIN(libcoremlpython) {
+     py::module m("libcoremlpython", "CoreML.Framework Python bindings");
+ 
++    bindNativeMainStack(m);
+     py::class_<Model>(m, "_MLModelProxy")
+         .def(py::init<const std::string&, const std::string&, const std::string&, const py::dict&>())
+         .def(py::init<const std::string&, const std::string&, const std::string&, const py::dict&, const py::object&>())
