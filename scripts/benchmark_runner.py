@@ -193,21 +193,21 @@ def write_results(out, records):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--device',choices=['gpu','npu']); p.add_argument('--target',choices=[*TARGETS,'all']); p.add_argument('--asset-dir',type=Path,default=ROOT/'.alphafold/assets'); p.add_argument('--reuse-root',action='append',default=[]); p.add_argument('--dependency-build',type=Path); p.add_argument('--python',type=Path); p.add_argument('--fetch-msas',action='store_true'); p.add_argument('--prepare',action='store_true',help='Prepare fixed assets only, no inference'); p.add_argument('--list',action='store_true'); p.add_argument('--warm-runs',type=int,default=1); p.add_argument('--subbatch',type=int,default=16); p.add_argument('--cuda-device',default=os.environ.get('CUDA_VISIBLE_DEVICES','0')); p.add_argument('--worker',type=Path,help=argparse.SUPPRESS); a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--device',choices=['gpu','npu']); p.add_argument('--target',choices=[*TARGETS,'all'],default='all'); p.add_argument('--asset-dir',type=Path,default=ROOT/'.alphafold/assets'); p.add_argument('--reuse-root',action='append',default=[]); p.add_argument('--dependency-build',type=Path); p.add_argument('--python',type=Path); msa=p.add_mutually_exclusive_group(); msa.add_argument('--fetch-msas',dest='fetch_msas',action='store_true'); msa.add_argument('--no-fetch-msas',dest='fetch_msas',action='store_false'); p.set_defaults(fetch_msas=True); p.add_argument('--prepare',action='store_true',help='Prepare fixed assets only, no inference'); p.add_argument('--list',action='store_true'); p.add_argument('--warm-runs',type=int,default=1); p.add_argument('--subbatch',type=int,default=16); p.add_argument('--cuda-device',default=os.environ.get('CUDA_VISIBLE_DEVICES','0')); p.add_argument('--worker',type=Path,help=argparse.SUPPRESS); a=p.parse_args()
     if a.worker: return worker(a.worker)
     if a.warm_runs<1 or a.subbatch<1: p.error('warm-runs and subbatch must be positive')
-    if a.list or (sys.stdin.isatty() and not a.target):
+    if a.list:
         for key,(name,n,*_) in TARGETS.items(): print(f'{key}: {name} ({n} aa)')
-    if a.list: return 0
-    device=a.device or ((input('Compute backend [gpu/npu]: ').strip().lower() or ('npu' if sys.platform=='darwin' else 'gpu')) if sys.stdin.isatty() and not a.prepare else 'gpu' if sys.platform!='darwin' else 'npu')
-    target=a.target or ((input('Target [gfp/500/1000/1500/2000/all]: ').strip().lower() or 'gfp') if sys.stdin.isatty() else 'gfp')
+        return 0
+    device=a.device or ('npu' if sys.platform=='darwin' else 'gpu')
+    target=a.target
     if device not in ('gpu','npu') or target not in (*TARGETS,'all'): p.error('Invalid backend or target')
     if not a.prepare and device=='npu' and sys.platform!='darwin': p.error('NPU backend is only available on Apple Silicon')
     if not a.prepare and sys.platform!='darwin' and (not a.cuda_device or ',' in a.cuda_device): p.error('Select exactly one CUDA device with --cuda-device')
     assets=a.asset_dir.expanduser().resolve(); assets.mkdir(parents=True,exist_ok=True); builds=find_builds(a.reuse_root)
     fetch=a.fetch_msas
-    if not fetch and sys.stdin.isatty(): fetch=input('Acquire missing public sequence/MSA assets (existing assets always reused)? [y/N]: ').strip().lower()=='y'
     keys=list(TARGETS) if target=='all' else [target]; records=[]
+    print(f'Benchmark plan: backend={device}, targets={",".join(keys)}, public_msa_fetch={fetch}, warm_runs={a.warm_runs}, prepare_only={a.prepare}',flush=True)
     out=ROOT/'benchmark_results'/f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}-{device}'; out.mkdir(parents=True)
     save(out/'.alphafold-result.json', {'kind':'alphafold-results','project':str(ROOT.resolve())})
     setup_error=None; dependency=None; python=None
@@ -231,3 +231,5 @@ def main():
 
 
 if __name__ == '__main__': raise SystemExit(main())
+
+# 2026-12-01: Default to all targets and public MSA acquisition, remove prompts, add an explicit no-fetch override, and retain cold/warm prediction counts (lines 196, 199, 210).

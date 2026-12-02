@@ -10,7 +10,7 @@ cd alphafold_p
 python3 run.py
 ```
 
-Choose GPU or NPU and GFP/500/1000/1500/2000/all. The stdlib bootstrap
+The command automatically runs all five fixed public benchmark targets (GFP/500/1000/1500/2000), without interactive prompts. It selects NPU hybrid on Apple Silicon macOS and CUDA GPU on Linux/WSL, reuses verified assets, and acquires missing public MSAs automatically. Use `--device gpu|npu`, `--target gfp|500|1000|1500|2000|all` or `--no-fetch-msas` to override these defaults. Each target runs one cold and one warm prediction by default. The stdlib bootstrap
 selects the platform before importing scientific packages. It installs a
 clone-owned environment under `.alphafold/`; a mismatched caller automatically
 downloads the release-pinned, SHA256-verified portable interpreter. No global

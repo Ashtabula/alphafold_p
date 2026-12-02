@@ -33,18 +33,20 @@ def main():
     if any(x in rest for x in ('--help','-h','--list')):
         print(__doc__)
         print('python3 run.py [--device gpu|npu] [--target gfp|500|1000|1500|2000|all]')
-        print('--install-only; --managed-python; --asset-dir PATH; --reuse-root PATH; --fetch-msas; --prepare')
+        print('Default: all five targets; macOS NPU hybrid / Linux CUDA GPU; automatic public MSA acquisition')
+        print('--install-only; --managed-python; --asset-dir PATH; --reuse-root PATH; --fetch-msas / --no-fetch-msas; --prepare; --warm-runs N')
         print('Targets: GFP238, T1079/505, T1061/949, P11388/1531, T1044/2180')
         return 0
     key = host_key()
     default = 'npu' if key.startswith('Darwin') else 'gpu'
-    device = args.device or ((input('Compute backend [gpu/npu] (%s): ' % default).strip().lower() or default) if sys.stdin.isatty() else default)
+    device = args.device or default
     if device not in ('gpu','npu') or device == 'npu' and not key.startswith('Darwin'):
         raise ValueError('NPU requires Apple Silicon macOS; Linux/WSL requires NVIDIA CUDA')
     with installation_lock(ROOT) as lock_fd:
         python = ensure(ROOT,device,force_managed=args.managed_python,lock_fd=lock_fd)
         if args.install_only:
             return 0
+        print('Automatic benchmark: backend=%s (all targets unless overridden)' % device, flush=True)
         env = isolated_env(ROOT/'.alphafold'); env['ALPHAFOLD_INSTALL_LOCK_FD'] = str(lock_fd)
         code = subprocess.call([str(python),'-B',str(ROOT/'scripts/benchmark_runner.py'),'--device',device]+rest,
                                cwd=str(ROOT),env=env,pass_fds=(lock_fd,))
@@ -57,3 +59,5 @@ if __name__ == '__main__':
     except (ValueError,RuntimeError,OSError) as exc:
         print('AlphaFold: %s' % exc,file=sys.stderr)
         sys.exit(2)
+
+# 2026-12-01: Use automatic platform backend selection and announce default benchmark; preserve installation, locking and exit contracts (lines 36, 42, 49).

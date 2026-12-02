@@ -1,11 +1,11 @@
 # Portable AlphaFold2 benchmark
 
-Clone this repository into any directory, enter it, and run `python3 run.py`. The interactive menu selects GPU/NPU and a target. Noninteractive examples:
+Clone this repository into any directory, enter it, and run `python3 run.py`. Without arguments, the launcher automatically selects NPU hybrid on macOS or CUDA GPU on Linux/WSL, runs all five fixed public targets, and acquires missing public MSAs without prompts. Verified existing assets are reused. Optional overrides:
 
 ```sh
 python3 run.py --device npu --target gfp
 python3 run.py --device gpu --target all
-python3 run.py --device npu --target all --fetch-msas
+python3 run.py --device npu --target all --no-fetch-msas
 python3 run.py --list
 ```
 
@@ -37,10 +37,10 @@ for retries; exact verified local weights avoid the large download. Chemistry
 data are acquired from a fixed revision with the original required hash.
 
 Historical GFP and T1079 MSA hashes remain pinned. If those bytes cannot be
-imported, `--fetch-msas` (or interactive consent) explicitly permits a newly
-acquired public ColabFold dataset. Its date/service/ticket/archive hash and
+imported, the automatic benchmark permits a newly acquired public ColabFold
+dataset (`--fetch-msas` is the explicit equivalent). Its date/service/ticket/archive hash and
 frozen alignment hash are recorded separately; it must not be compared as the
-historical dataset. Without consent, missing alignments are an error. No private
+historical dataset. With `--no-fetch-msas`, missing alignments are an error. No private
 sequence is submitted: this launcher uses only the five fixed public targets.
 `--prepare --target all --fetch-msas` prepares inputs without inference after
 software installation. Transfer the same frozen bundle to CUDA machines,

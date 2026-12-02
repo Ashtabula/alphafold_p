@@ -34,6 +34,16 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(assets.check_sequence(assets.GFP,'gfp'),assets.GFP)
         with self.assertRaises(ValueError): assets.check_sequence('A'*238,'gfp')
 
+    def test_automatic_suite_and_explicit_overrides(self):
+        for args,keys,fetch in [([],list(assets.TARGETS),True),(['--target','gfp','--no-fetch-msas'],['gfp'],False),(['--target','500','--fetch-msas'],['500'],True)]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as d, patch.object(run,'ROOT',Path(d)), patch.object(run,'find_builds',return_value=[]), patch.object(run,'stage_weights'), patch.object(run,'select_dependency',return_value='/unused/bridge'), patch.object(run,'command',return_value='fixture'), patch.object(run,'prepare_target',side_effect=lambda root,key,builds,fetch: dict(target=assets.TARGETS[key][0],length=assets.TARGETS[key][1])) as prepare, patch.object(run,'run_one',return_value=dict(status='PASS',exit_code=0)) as execute, patch('sys.argv',['benchmark_runner.py','--device','gpu','--asset-dir',d+'/assets']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
+                self.assertEqual(run.main(),0)
+                self.assertEqual([c.args[1] for c in prepare.call_args_list],keys)
+                self.assertTrue(all(c.args[3] is fetch for c in prepare.call_args_list))
+                self.assertEqual(execute.call_count,len(keys))
+                self.assertTrue(all(c.args[0]['warm_runs']==1 for c in execute.call_args_list))
+                self.assertTrue(all(c.args[0]['backend']=='gpu' for c in execute.call_args_list))
+
     def test_msa_identity_and_width(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'msa.a3m'; p.write_text('>query\nACDE\n>homolog\nACx-E\n')
@@ -172,3 +182,5 @@ class FrontendTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+# 2026-12-01: Add all-target, MSA override and unchanged warm-run regression tests (lines 37).

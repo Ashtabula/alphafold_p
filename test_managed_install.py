@@ -21,6 +21,15 @@ class ManagedInstallTests(unittest.TestCase):
             self.assertEqual(launcher.main(),0)
             self.assertEqual(ensure.call_args.args[:2],(launcher.ROOT,'gpu'))
 
+    def test_automatic_backend_and_no_interactive_prompt(self):
+        launcher=self.launcher()
+        for host,expected,args in [('Darwin-arm64','npu',[]),('Linux-x86_64','gpu',[]),('Darwin-arm64','gpu',['--device','gpu','--target','gfp','--no-fetch-msas'])]:
+            with self.subTest(host=host,args=args), tempfile.TemporaryDirectory() as d, patch.object(launcher,'ROOT',Path(d)), patch.object(install,'host_key',return_value=host), patch.object(install,'installation_lock',return_value=__import__('contextlib').nullcontext(7)), patch.object(install,'ensure',return_value=Path('/unused/python')) as ensure, patch.object(launcher.subprocess,'call',return_value=0) as call, patch('sys.argv',['run.py']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
+                self.assertEqual(launcher.main(),0)
+                self.assertEqual(ensure.call_args.args[:2],(Path(d),expected))
+                self.assertEqual(call.call_args.args[0][3:],['--device',expected]+(args[2:] if args else []))
+                self.assertEqual(call.call_args.kwargs['pass_fds'],(7,))
+
     def test_positional_uninstall_does_not_import_installed_environment(self):
         launcher=self.launcher()
         with patch('sys.argv',['run.py','uninstall','--dry-run','--all']), patch.object(install,'ensure') as ensure, patch.object(install,'uninstall') as remove:
@@ -39,3 +48,5 @@ class ManagedInstallTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+# 2026-12-01: Add no-prompt backend/default and explicit override regression test (lines 24).
