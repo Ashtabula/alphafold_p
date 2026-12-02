@@ -110,6 +110,11 @@ def worker(job_path):
         report['process_features_s'] = time.perf_counter()-t; report['processed_features_sha256'] = feature_digest(features, np)
         report['masks'] = {key: {'shape': list(a.shape), 'active_rows': [int(np.any(m != 0, axis=-1).sum()) for m in a.reshape((-1, *a.shape[-2:]))]} for key in ('msa_mask','extra_msa_mask') for a in [np.asarray(features[key])]}
         report['main_msa_depth'] = report['masks']['msa_mask']['shape'][-2]; report['extra_msa_depth'] = report['masks']['extra_msa_mask']['shape'][-2]
+        if mac:
+            stage = 'replay_export'; t = time.perf_counter()
+            from scripts.cross_platform_replay import export_input, export_prediction
+            replay_dir = out/'replay_bundle'; export_input(replay_dir, features, runner.config, report, ROOT)
+            report['replay_bundle'] = 'replay_bundle'; report['replay_input_export_s'] = time.perf_counter()-t
         save(result_path, report)
         stage = 'prediction'; prediction_records = []; previous_calls = 0
         for i in range(job['warm_runs']+1):
@@ -127,6 +132,9 @@ def worker(job_path):
             if i == 0:
                 prot = protein.from_prediction(features, pred, b_factors=np.repeat(plddt[:, None], residue_constants.atom_type_num, axis=-1))
                 (out/'unrelaxed.pdb').write_text(protein.to_pdb(prot)); del prot
+            if mac and i in (0,job['warm_runs']):
+                t_export = time.perf_counter(); export_prediction(replay_dir, features, pred, 'cold' if i == 0 else 'warm')
+                report.setdefault('replay_prediction_export_s', []).append(time.perf_counter()-t_export)
             del pred, xyz, plddt; gc.collect()
             save(result_path, report)
         report['warm_prediction_s'] = statistics.median(report['warm_samples_s'])
@@ -252,3 +260,5 @@ if __name__ == '__main__': raise SystemExit(main())
 # 2026-12-01: Default to all targets and public MSA acquisition, remove prompts, add an explicit no-fetch override, and retain cold/warm prediction counts (lines 196, 199, 210).
 
 # 2026-12-02: Load bundled A3M datasets in all modes and allow weight downloads only in --prepare.
+
+# 2026-12-02: Export exact processed features, effective model config, input/weight digests, and cold/last-warm raw predictions on Mac. Export is outside timed prediction calls; preserve all original model settings, failure handling and PDB output.
