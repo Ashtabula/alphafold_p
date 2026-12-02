@@ -160,16 +160,16 @@ def run_cuda(bundle, upstream, assets, cache, out, warm_runs):
     except Exception: tm_version = None
     identity = {"format":FORMAT,"reference_commit":UPSTREAM_COMMIT,"processed_features_sha256":manifest["processed_features_sha256"],"model_config_sha256":manifest["files"]["model_config.json"],"weights_sha256":manifest["weights_sha256"],"seed":manifest["seed"],"gpu":gpu,"nvidia_smi":hardware,"jax":jax.__version__,"jaxlib":jaxlib.__version__,"numpy":np.__version__,"haiku":haiku.__version__,"tensorflow":tf.__version__,"python":sys.version,"jax_matmul_precision":str(jax.config.jax_default_matmul_precision),"xla_flags":os.environ.get("XLA_FLAGS",""),"warm_runs":warm_runs}
     cache.mkdir(parents=True,exist_ok=True); key = hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest(); ref = cache/key
+    features = load_npz(features_path)
+    if feature_digest(features) != manifest["processed_features_sha256"]: raise ValueError("Canonical processed features hash mismatch")
     reused = ref.exists()
     if reused:
         receipt = read_json(ref/"reference.json")
         if receipt["identity"] != identity or receipt["status"] != "PASS": raise ValueError("Existing CUDA reference identity/status mismatch")
         for name, sha in receipt["files"].items():
             if digest(ref/name) != sha: raise ValueError(f"Changed cached CUDA file: {name}")
-        print(f"Reusing verified CUDA reference: {ref}",flush=True)
+        print(f"Reusing verified CUDA reference: {ref}",flush=True); del features; gc.collect()
     else:
-        features = load_npz(features_path)
-        if feature_digest(features) != manifest["processed_features_sha256"]: raise ValueError("Canonical processed features hash mismatch")
         cfg = ml_collections.ConfigDict(read_json(config_path))
         if int(cfg.model.num_recycle) != manifest["recycles"] or int(cfg.model.global_config.subbatch_size) != manifest["subbatch"]: raise ValueError("Model configuration mismatch")
         t = time.perf_counter(); params = data.get_model_haiku_params(manifest["model"],str(assets)); runner = model.RunModel(cfg,params); load_s = time.perf_counter()-t; del params
@@ -203,6 +203,21 @@ def run_cuda(bundle, upstream, assets, cache, out, warm_runs):
     return result
 
 
+def compare_cuda_references(a100, t4):
+    """Compare two verified stock references from the same exact input and model."""
+    a100,t4=Path(a100),Path(t4); ra,rt=read_json(a100/"reference.json"),read_json(t4/"reference.json")
+    for directory, receipt, gpu in ((a100,ra,"A100"),(t4,rt,"T4")):
+        if receipt["status"]!="PASS" or gpu not in receipt["identity"]["gpu"].upper(): raise ValueError(f"Not a verified {gpu} reference")
+        for name, sha in receipt["files"].items():
+            if digest(directory/name)!=sha: raise ValueError(f"Changed reference file: {name}")
+    keys=("reference_commit","processed_features_sha256","model_config_sha256","weights_sha256","seed","warm_runs")
+    if any(ra["identity"][key]!=rt["identity"][key] for key in keys): raise ValueError("A100/T4 input, model or timing protocol differs")
+    result={"status":"PASS","target":ra["target"],"length":ra["length"],"a100_gpu":ra["identity"]["gpu"],"t4_gpu":rt["identity"]["gpu"],"a100_cold_s":ra["cold_prediction_s"],"t4_cold_s":rt["cold_prediction_s"],"a100_warm_s":ra["warm_prediction_s"],"t4_warm_s":rt["warm_prediction_s"],"t4_over_a100_warm_ratio":rt["warm_prediction_s"]/ra["warm_prediction_s"],"environment_identical":all(ra["identity"][key]==rt["identity"][key] for key in ("jax","jaxlib","numpy","haiku","tensorflow","python","jax_matmul_precision","xla_flags")),"comparisons":{}}
+    for phase in ("cold","warm"):
+        name=f"prediction_{phase}.npz"; result["comparisons"][phase]=compare_predictions(load_npz(t4/name),load_npz(a100/name))
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("bundle","upstream","assets","cache","out"): p.add_argument("--"+name,required=True,type=Path)
@@ -211,3 +226,5 @@ def main():
 
 
 if __name__ == "__main__": main()
+
+# 2026-12-02: Verify canonical input arrays even on cache hits; add matched A100/T4 direct reference comparison. No inference is repeated to compare cached references.
