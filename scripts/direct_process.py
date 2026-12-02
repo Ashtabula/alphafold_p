@@ -95,11 +95,11 @@ def failure_status(code):
   return {75: 'NOT_RUN_CAPACITY', 65: 'FAIL_NUMERICAL_RANGE'}.get(code, 'FAIL')
 
 
-def supervise(argv, cwd, env, directory):
+def supervise(argv, cwd, env, directory, *, pass_fds=()):
   """Wait for the actual child and drain both pipes before returning."""
   with open(Path(directory)/'stdout.log', 'wb') as out, open(Path(directory)/'stderr.log', 'wb') as err:
     process = subprocess.Popen(argv, cwd=cwd, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
     threads = [threading.Thread(target=_copy, args=(pipe, log, destination))
         for pipe, log, destination in (
             (process.stdout, out, sys.stdout.buffer),
@@ -112,3 +112,6 @@ def supervise(argv, cwd, env, directory):
       target_exit_verified=process.poll() is not None,
       streams_closed=out.closed and err.closed and process.stdout.closed and process.stderr.closed,
       oom_evidence=None, resource_reclassification=False)
+
+# 2026-12-01 change: supervise accepts optional inherited checkout lock file
+# descriptors so an active benchmark child continues to exclude uninstall.

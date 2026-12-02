@@ -35,6 +35,9 @@ def bridge_build_root():
 
 
 def _native_main_bridge_hash(build):
+  if (Path(build).resolve() / 'managed-native.json').is_file():
+    from scripts.managed_bridge import verify_managed_native
+    return verify_managed_native(build)['native_sha256']
   receipt = Path(build).resolve() / 'cleanroom/bridge/activation-gate.json'
   if not receipt.exists():
     return NATIVE_MAIN_BRIDGE_SHA256
@@ -275,3 +278,7 @@ def _build_specialization(runtime, shape, identity):
     temporary.write_text(json.dumps(dict(identity=identity,models=records),indent=2))
     temporary.replace(manifest)
   return stack
+
+# 2026-12-01 change: _native_main_bridge_hash supports the checkout-owned
+# source-built bridge receipt, with actual source/binary/smoke verification.
+# Historical verified binary and activation receipt checks remain unchanged.

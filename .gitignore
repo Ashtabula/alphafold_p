@@ -8,3 +8,5 @@ CLEANROOM.md
 alphafold/common/stereo_chemical_props.txt
 /assets/
 /benchmark_results/
+
+/.alphafold/
