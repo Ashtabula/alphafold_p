@@ -216,9 +216,13 @@ def _build_specialization(runtime, shape, identity):
       if not use_native:models[stage]=ct.models.CompiledMLModel(item['compiled_path'],compute_units=unit)
       continue
     start = time.perf_counter()
+    tiling = identity.get('tiling') or {}
     graph = build_stage(num_seq, num_res, weights, stage, backend='hwc',head_counts=heads,
         runtime_weights=True, io_dtype=dtype, weight_dtype=dtype,
         precision=runtime.compute_precision, compute_units=unit,
+        row_attn_tile=tiling.get('row_attn_tile'),
+        tri_attn_tile=tiling.get('tri_attn_tile'),
+        opm_tile=tiling.get('opm_tile'),
         **(dict(strip_unused_inputs=True, msa_lowering='folded' if stage == 'msa' else 'manual') if use_native else {}))
     record = dict(stage=stage, conversion_s=time.perf_counter()-start,
                   compute_units=str(unit), runtime_weights=True)

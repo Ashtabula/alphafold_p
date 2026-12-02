@@ -11,7 +11,30 @@ import threading
 
 import numpy as np
 
-GRAPH_VERSION = 'main3-shape-v1'
+GRAPH_VERSION = 'main3-shape-v2-tiled'
+
+
+def tiling_parameters(runtime, shape, heads=None, outer_channels=None):
+  from alphafold.model.macos_coreml import (
+      DEFAULT_ATTN_MASK_MAX_ELEMENTS,
+      DEFAULT_OPM_OUTER_MAX_ELEMENTS,
+      default_attention_tile_size,
+      default_opm_tile_size,
+  )
+  k, n = int(shape[0]), int(shape[1])
+  h = dict(row=8, tri_start=4, tri_end=4)
+  h.update(heads or getattr(runtime, 'main_stack_heads', None) or {})
+  co = int(outer_channels) if outer_channels is not None else 32
+  row_tile = getattr(runtime, 'main_stack_row_attn_tile', None)
+  tri_tile = getattr(runtime, 'main_stack_tri_attn_tile', None)
+  opm_tile = getattr(runtime, 'main_stack_opm_tile', None)
+  return dict(
+      row_attn_tile=int(row_tile) if row_tile is not None else default_attention_tile_size(k, h['row'], n),
+      tri_attn_tile=int(tri_tile) if tri_tile is not None else default_attention_tile_size(n, max(h['tri_start'], h['tri_end']), n),
+      opm_tile=int(opm_tile) if opm_tile is not None else default_opm_tile_size(n, co),
+      attn_mask_max_elements=int(DEFAULT_ATTN_MASK_MAX_ELEMENTS),
+      opm_outer_max_elements=int(DEFAULT_OPM_OUTER_MAX_ELEMENTS),
+  )
 
 
 def weight_identity(runtime):
@@ -36,19 +59,23 @@ def allocation_estimate(shape, *, heads, outer_channels, weight_bytes=0,
   k, n, cm, cz, layers = map(int, shape)
   if min(k, n, cm, cz, layers) < 1:
     raise ValueError('Nonpositive Main shape')
+  from alphafold.model.macos_coreml import default_attention_tile_size, default_opm_tile_size
   mr, mc, tas, tae = (int(heads[t]) for t in ('row', 'col', 'tri_start', 'tri_end'))
+  row_tile = default_attention_tile_size(k, mr, n)
+  tri_tile = default_attention_tile_size(n, max(tas, tae), n)
+  opm_tile = default_opm_tile_size(n, int(outer_channels))
   tensors = dict(
       entry_and_casts=4 * (k*n*cm + n*n*cz) * (4 + itemsize),
       masks=4 * (k*n + n*n),
       iosurface_slots=(2 * (2*k*n*cm + n*n*cz) * itemsize if backings else 0),
       msa_transition=4 * k*n*cm*4,
-      opm_outer=4 * n*n*int(outer_channels)**2,
+      opm_outer=4 * opm_tile*n*int(outer_channels)**2,
       triangle_fp32_island=8 * 4 * n*n*cz,
       # Fused SDPA does not materialize QK logits and probabilities separately.
-      # Pair bias still broadcasts to a full attention mask in the current MIL.
-      row_attention=itemsize * k*mr*n*n,
+      # Tiled pair bias bounds broadcast attention masks per tile.
+      row_attention=itemsize * row_tile*mr*n*n,
       col_attention=itemsize * n*mc*k*k,
-      triangle_attention=itemsize * n*max(tas, tae)*n*n,
+      triangle_attention=itemsize * tri_tile*max(tas, tae)*n*n,
       staged_weights=weight_bytes * (1 + itemsize/4),
   )
   transient=('msa_transition','opm_outer','triangle_fp32_island','row_attention','col_attention','triangle_attention')
@@ -98,7 +125,8 @@ def cache_identity(runtime, shape, *, bridge_sha256, half, native):
       compute_units=['CPU_AND_GPU', 'CPU_AND_NE', 'CPU_AND_GPU'], backend='hwc',
       msa_lowering='folded' if native else 'manual', strip_unused_inputs=native,
       native_loop=native, backings=bool(getattr(runtime, 'main_stack_backings', True)),
-      bridge_sha256=bridge_sha256, head_counts=getattr(runtime, 'main_stack_heads', None))
+      bridge_sha256=bridge_sha256, head_counts=getattr(runtime, 'main_stack_heads', None),
+      tiling=tiling_parameters(runtime, shape))
 
 
 def identity_digest(identity):
@@ -150,8 +178,13 @@ class ShapeStackCache:
             self.retired.append(dict(key=oldkey,report=old.report()))
             old.close()
             self.events.append(dict(event='evict', key=oldkey))
+          emit = getattr(self.runtime, '_emit_progress', None)
+          if emit is not None:
+            emit('main_specialization_start', shape=list(shape), key=key)
           self.entries[key] = self.resolver(shape, identity)
           self.events.append(dict(event='miss', key=key, shape=shape))
+          if emit is not None:
+            emit('main_specialization_done', shape=list(shape), key=key)
         else:
           self.events.append(dict(event='hit', key=key, shape=shape))
         stack = self.entries[key]

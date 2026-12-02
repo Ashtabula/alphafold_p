@@ -188,6 +188,208 @@ class FrontendTests(unittest.TestCase):
             self.assertTrue(forwarded_while_running)
             self.assertFalse(child.is_alive()); self.assertTrue(result[0]['streams_closed'])
 
+    def test_cross_platform_replay_export_round_trip(self):
+        try:
+            import numpy as np
+            from alphafold.common import residue_constants
+            from scripts import cross_platform_replay as replay
+        except ImportError as exc:
+            self.skipTest(f'replay dependency unavailable: {exc}')
+        n_res = 5
+        aatype = np.array([0, 1, 2, 3, 4], dtype=np.int32)
+        residue_index = np.arange(n_res, dtype=np.int32)
+        features = {
+            'aatype': np.tile(aatype[None, :], (4, 1)),
+            'residue_index': np.tile(residue_index[None, :], (4, 1)),
+            'msa_mask': np.ones((4, 8, n_res), dtype=np.float32),
+            'extra_msa_mask': np.zeros((4, 16, n_res), dtype=np.float32),
+        }
+        atom_mask = np.zeros((n_res, residue_constants.atom_type_num), dtype=np.float32)
+        atom_mask[:, 1] = 1.0  # CA present on every residue
+        coords = np.zeros((n_res, residue_constants.atom_type_num, 3), dtype=np.float32)
+        coords[:, 1, :] = np.array(
+            [[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [7.6, 1.0, 0.0], [11.4, 0.0, 0.0], [15.2, 1.0, 0.0]],
+            dtype=np.float32,
+        )
+        pred_cold = {
+            'plddt': np.array([91.0, 92.5, 93.0, 94.5, 95.0], dtype=np.float32),
+            'ptm': np.float32(0.875),
+            'predicted_aligned_error': np.full((n_res, n_res), 1.25, dtype=np.float32),
+            'structure_module': {'final_atom_positions': coords, 'final_atom_mask': atom_mask},
+        }
+        pred_warm = {
+            'plddt': pred_cold['plddt'].copy(),
+            'ptm': np.float32(0.875),
+            'predicted_aligned_error': pred_cold['predicted_aligned_error'].copy(),
+            'structure_module': {'final_atom_positions': coords.copy(), 'final_atom_mask': atom_mask.copy()},
+        }
+        feat_sha = replay.feature_digest(features)
+        report = {
+            'input': {'target': 'SYN5', 'length': n_res, 'sequence_sha256': 'a' * 64, 'msa_sha256': 'b' * 64},
+            'model': 'model_3_ptm', 'seed': 42, 'recycles': 3, 'subbatch': 16,
+            'templates': False, 'relaxation': False,
+            'processed_features_sha256': feat_sha,
+            'weights_sha256': 'c' * 64,
+            'backend': 'Core ML CPU_AND_GPU + JAX CPU',
+            'precision': 'Core ML FP16',
+            'hardware': {'cpu': 'fixture'},
+            'versions': {'python': '3.12'},
+        }
+        cfg = SimpleNamespace(to_dict=lambda: {'model': {'num_recycle': 3, 'global_config': {'subbatch_size': 16}}})
+        with tempfile.TemporaryDirectory() as d:
+            bundle = Path(d) / 'replay_bundle'
+            manifest = replay.export_input(bundle, features, cfg, report, Path(__file__).resolve().parent)
+            self.assertEqual(manifest['processed_features_sha256'], feat_sha)
+            replay.export_prediction(bundle, features, pred_cold, 'cold')
+            replay.export_prediction(bundle, features, pred_warm, 'warm')
+            final_manifest = replay.read_json(bundle / 'manifest.json')
+            for name in ('processed_features.npz', 'model_config.json', 'prediction_cold.npz', 'prediction_warm.npz'):
+                self.assertTrue(replay.checked_file(bundle, final_manifest, name).is_file())
+            reloaded_features = replay.load_npz(bundle / 'processed_features.npz')
+            self.assertEqual(replay.feature_digest(reloaded_features), feat_sha)
+            cold_arrs = replay.load_npz(bundle / 'prediction_cold.npz')
+            warm_arrs = replay.load_npz(bundle / 'prediction_warm.npz')
+            for key in ('atom_positions', 'atom_mask', 'aatype', 'residue_index', 'plddt', 'ptm', 'pae'):
+                self.assertTrue(np.array_equal(cold_arrs[key], warm_arrs[key]), f'round-trip mismatch for {key}')
+            cmp_metrics = replay.compare_predictions(cold_arrs, warm_arrs)
+            self.assertEqual(cmp_metrics['ca_count'], n_res)
+            self.assertAlmostEqual(cmp_metrics['ca_rmsd_A'], 0.0, places=12)
+            self.assertEqual(cmp_metrics['plddt_mae'], 0.0)
+            self.assertEqual(cmp_metrics['ptm_abs_difference'], 0.0)
+            self.assertEqual(cmp_metrics['pae_mae_A'], 0.0)
+
+    def test_benchmark_worker_exercises_replay_exports_outside_timed_predict(self):
+        try:
+            import numpy as np
+            import coremltools as ct
+            from alphafold.common import residue_constants
+            from alphafold.data import pipeline as af_pipeline
+            from alphafold.model import config as af_config, data as af_data, model as af_model
+            from scripts import cross_platform_replay as replay
+            from scripts import local_bridge_activation as bridge_act
+        except ImportError as exc:
+            self.skipTest(f'worker replay fixture dependency unavailable: {exc}')
+        if sys.platform != 'darwin':
+            self.skipTest('Mac replay export path requires darwin')
+        n_res = 5
+        aatype = np.array([0, 1, 2, 3, 4], dtype=np.int32)
+        residue_index = np.arange(n_res, dtype=np.int32)
+        features = {
+            'aatype': np.tile(aatype[None, :], (4, 1)),
+            'residue_index': np.tile(residue_index[None, :], (4, 1)),
+            'msa_mask': np.ones((4, 8, n_res), dtype=np.float32),
+            'extra_msa_mask': np.zeros((4, 16, n_res), dtype=np.float32),
+        }
+        atom_mask = np.zeros((n_res, residue_constants.atom_type_num), dtype=np.float32)
+        atom_mask[:, 1] = 1.0
+        coords = np.zeros((n_res, residue_constants.atom_type_num, 3), dtype=np.float32)
+        coords[:, 1, :] = np.array(
+            [[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [7.6, 1.0, 0.0], [11.4, 0.0, 0.0], [15.2, 1.0, 0.0]],
+            dtype=np.float32,
+        )
+        pred_template = {
+            'plddt': np.array([90.0, 91.0, 92.0, 93.0, 94.0], dtype=np.float32),
+            'ptm': np.float32(0.85),
+            'predicted_aligned_error': np.full((n_res, n_res), 1.5, dtype=np.float32),
+            'structure_module': {'final_atom_positions': coords, 'final_atom_mask': atom_mask},
+        }
+        events = []
+        orig_export_input = replay.export_input
+        orig_export_prediction = replay.export_prediction
+
+        def spy_export_input(*args, **kwargs):
+            events.append('export_input')
+            return orig_export_input(*args, **kwargs)
+
+        def spy_export_prediction(directory, feat, pred, phase):
+            events.append(f'export_prediction_{phase}')
+            time.sleep(0.05)
+            return orig_export_prediction(directory, feat, pred, phase)
+
+        class FakeDataPipeline:
+            def __init__(self, use_precomputed_msas=True):
+                pass
+            def process(self, input_fasta_path, msa_output_dir):
+                return {'msa': np.zeros((2, n_res), dtype=np.int32)}
+
+        class FakeRuntime:
+            progress_hook = None
+            def snapshot(self):
+                return {'fallback_counts': {}, 'stage_timings': {}}
+
+        class FakeRunModel:
+            def __init__(self, cfg, params, **kwargs):
+                self.config = cfg
+                self._coreml_runtime = FakeRuntime()
+                self.last_coreml_prepare_s = 0.0
+                self._predict_idx = 0
+            def process_features(self, raw, random_seed=42):
+                events.append('process_features')
+                return dict(features)
+            def predict(self, feat, random_seed=42):
+                events.append(f'predict_{self._predict_idx}')
+                self._predict_idx += 1
+                return pred_template
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            out = base / 'out'; out.mkdir()
+            scratch = base / 'scratch'; scratch.mkdir()
+            assets_dir = base / 'assets'; (assets_dir / 'params').mkdir(parents=True)
+            weights_path = assets_dir / 'params/params_model_3_ptm.npz'
+            weights_path.write_bytes(b'fixture-weights')
+            fasta_path = base / 'target.fasta'; fasta_path.write_text('>SYN5\nARNDC\n')
+            msa_path = base / 'msa.a3m'; msa_path.write_text('>q\nARNDC\n')
+            job = {
+                'out': str(out),
+                'scratch': str(scratch),
+                'assets': str(assets_dir),
+                'backend': 'gpu',
+                'warm_runs': 1,
+                'subbatch': 16,
+                'dependency_build': str(Path(sys.prefix).resolve().parent / 'bridge'),
+                'input': {
+                    'target': 'SYN5',
+                    'length': n_res,
+                    'fasta': str(fasta_path),
+                    'msa': str(msa_path),
+                    'sequence_sha256': hashlib.sha256(b'ARNDC').hexdigest(),
+                    'msa_sha256': hashlib.sha256(msa_path.read_bytes()).hexdigest(),
+                },
+            }
+            job_path = out / 'job.json'
+            job_path.write_text(json.dumps(job))
+            ct_pkg_dir = Path(ct.__file__).resolve().parent
+            with patch.object(bridge_act, 'verify_install', return_value=ct_pkg_dir), \
+                 patch.object(af_pipeline, 'DataPipeline', FakeDataPipeline), \
+                 patch.object(af_data, 'get_model_haiku_params', return_value={}), \
+                 patch.object(af_model, 'RunModel', FakeRunModel), \
+                 patch.object(run, 'runtime_snapshot', return_value={'fallback_counts': {}, 'stage_timings': {}}), \
+                 patch.object(replay, 'export_input', side_effect=spy_export_input), \
+                 patch.object(replay, 'export_prediction', side_effect=spy_export_prediction):
+                code = run.worker(job_path)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                events,
+                ['process_features', 'export_input', 'predict_0', 'export_prediction_cold', 'predict_1', 'export_prediction_warm'],
+            )
+            worker_report = json.loads((out / 'worker.json').read_text())
+            self.assertEqual(worker_report['status'], 'PASS')
+            self.assertEqual(worker_report['replay_bundle'], 'replay_bundle')
+            self.assertGreater(worker_report['replay_input_export_s'], 0.0)
+            self.assertEqual(len(worker_report['replay_prediction_export_s']), 2)
+            # Export spies sleep 50ms; timed predictions must exclude export durations.
+            self.assertGreaterEqual(worker_report['replay_prediction_export_s'][0], 0.04)
+            self.assertGreaterEqual(worker_report['replay_prediction_export_s'][1], 0.04)
+            self.assertLess(worker_report['cold_prediction_and_compile_s'], 0.03)
+            self.assertLess(worker_report['warm_samples_s'][0], 0.03)
+            bundle = out / 'replay_bundle'
+            manifest = replay.read_json(bundle / 'manifest.json')
+            for name in ('processed_features.npz', 'model_config.json', 'prediction_cold.npz', 'prediction_warm.npz'):
+                self.assertTrue(replay.checked_file(bundle, manifest, name).is_file())
+
 
 if __name__ == '__main__': unittest.main()
 

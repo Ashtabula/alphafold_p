@@ -28,7 +28,6 @@ from alphafold.model import config as af_config
 from alphafold.model import folding
 from alphafold.model import model as af_model
 from alphafold.model import modules
-from alphafold.relax import amber_minimize
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -135,6 +134,10 @@ class MacOSPortTest(absltest.TestCase):
       self.assertIn(('other/pair_transition', 0), rt._models)
 
   def test_openmm_platform_selection_no_cuda_crash(self):
+    try:
+      from alphafold.relax import amber_minimize
+    except ModuleNotFoundError as exc:
+      self.skipTest(f"OpenMM relaxation dependency unavailable: {exc}")
     cpu_plat = amber_minimize.select_openmm_platform(use_gpu=False)
     self.assertEqual(cpu_plat.getName(), "CPU")
     gpu_plat = amber_minimize.select_openmm_platform(use_gpu=True)
@@ -938,13 +941,181 @@ class MacOSPortTest(absltest.TestCase):
     for plan_key in (
         "extra_msa_row_attn_fused",
         "extra_msa_col_global_attn_fused",
-        "extra_msa_trans_opm_fused",
+        "extra_msa_trans_lr_fused",
+        "extra_msa_opm_tile_fused",
     ):
       self.assertIn(plan_key, rt_gpu.compute_plans)
       plan = rt_gpu.compute_plans[plan_key]
       self.assertGreater(plan["total_ops"], 0)
       self.assertIn("MLGPUComputeDevice", plan["device_op_counts"])
     rt_gpu.close()
+
+  def test_run_extra_msa_block_fused_streaming_opm_flushes_masks_and_immutability(self):
+    if sys.platform != "darwin":
+      self.skipTest("Core ML runtime requires macOS.")
+
+    cfg = af_config.model_config("model_3")
+    gc = cfg.model.global_config
+    evo_cfg = cfg.model.embeddings_and_evoformer.evoformer
+    rng = np.random.default_rng(2029)
+    key = jax.random.PRNGKey(19)
+
+    # Non-divisible S_extra=20 (chunk_seq=6 -> 6,6,6,2; s_contract=7 -> multiple flushes)
+    # and N_res=13 (chunk_res=5 -> 5,5,3; opm_tile_i=5 -> 5,5,3 partial residue tiles).
+    s_extra, n_res, c_m, c_z = 20, 13, 64, 128
+    msa_np = rng.standard_normal((s_extra, n_res, c_m)).astype(np.float32) * 0.4
+    msa_mask_np = np.ones((s_extra, n_res), dtype=np.float32)
+    # Interleaved completely inactive rows (nonzero activations in msa_np) plus partial residue masks
+    # to exercise active-row skipping, original mask denominator, and all-masked column attention.
+    msa_mask_np[2, :] = 0.0
+    msa_mask_np[9, :] = 0.0
+    msa_mask_np[18, :] = 0.0
+    msa_mask_np[0, 3] = 0.0
+    msa_mask_np[5, 7:10] = 0.0
+    msa_mask_np[:, -1] = 0.0
+    pair_np = rng.standard_normal((n_res, n_res, c_z)).astype(np.float32) * 0.4
+    pair_mask_np = np.ones((n_res, n_res), dtype=np.float32)
+    pair_mask_np[-1, :] = 0.0
+    pair_mask_np[:, -1] = 0.0
+
+    prefix = "alphafold/alphafold_iteration/evoformer/extra_msa_stack"
+
+    def _extra_block(msa, msa_m, pair, pair_m):
+      mod = modules.EvoformerIteration(evo_cfg, gc, is_extra_msa=True, name="extra_msa_stack")
+      return mod(
+          activations={"msa": msa, "pair": pair},
+          masks={"msa": msa_m, "pair": pair_m},
+          is_training=False,
+      )
+
+    fn = hk.transform(_extra_block)
+    raw_params = fn.init(
+        key,
+        jnp.asarray(msa_np),
+        jnp.asarray(msa_mask_np),
+        jnp.asarray(pair_np),
+        jnp.asarray(pair_mask_np),
+    )
+    mut = hk.data_structures.to_mutable_dict(raw_params)
+    for k, sub in mut.items():
+      for p_name in ("weights", "output_w"):
+        if p_name in sub and np.all(np.asarray(sub[p_name]) == 0):
+          mut[k][p_name] = jnp.asarray(
+              rng.standard_normal(sub[p_name].shape).astype(np.float32) * 0.05
+          )
+      # Explicit nonzero OPM output bias so adding bias more than once across flushes fails loudly.
+      if k.endswith("outer_product_mean") and "output_b" in sub:
+        mut[k]["output_b"] = jnp.asarray(
+            rng.standard_normal(sub["output_b"].shape).astype(np.float32) * 0.25 + 0.15
+        )
+    block_params = hk.data_structures.to_immutable_dict(mut)
+
+    ref_active = fn.apply(
+        block_params,
+        key,
+        jnp.asarray(msa_np),
+        jnp.asarray(msa_mask_np),
+        jnp.asarray(pair_np),
+        jnp.asarray(pair_mask_np),
+    )
+    msa_mask_empty = np.zeros((s_extra, n_res), dtype=np.float32)
+    ref_empty = fn.apply(
+        block_params,
+        key,
+        jnp.asarray(msa_np),
+        jnp.asarray(msa_mask_empty),
+        jnp.asarray(pair_np),
+        jnp.asarray(pair_mask_np),
+    )
+
+    stacked_params = {}
+    for k, sub in block_params.items():
+      full_k = f"alphafold/alphafold_iteration/evoformer/{k}"
+      stacked_params[full_k] = {
+          pn: np.asarray(pv)[None, ...] for pn, pv in sub.items()
+      }
+      evo_k = full_k.replace("/extra_msa_stack", "/evoformer_iteration")
+      stacked_params[evo_k] = {
+          pn: np.asarray(pv)[None, ...] for pn, pv in sub.items()
+      }
+
+    work_dir = _test_coreml_work_dir("extra_msa_streaming_edge_fp32")
+    rt = macos_coreml.CoreMLHybridRuntime(
+        precision="fp32",
+        compute_units="CPU_ONLY",
+        enabled_subgraphs=("extra_msa_block_fused",),
+        work_dir=work_dir,
+        inspect_first_layer_plan=False,
+    )
+    self.addCleanup(rt.close)
+    with mock.patch.object(macos_coreml, "default_opm_tile_size", return_value=5):
+      rt.prepare(
+          stacked_params,
+          num_res=n_res,
+          num_seq=0,
+          num_extra_seq=s_extra,
+          num_evoformer_blocks=1,
+          extra_msa_chunk_seq=6,
+          extra_msa_chunk_res=5,
+      )
+    self.assertEqual(rt._extra_opm_tile_i, 5)
+    # Recompile the OPM tile model with s_contract=7 (< 17 active rows) to force 3 flushes (7, 7, 3).
+    c_outer = int(rt._extra_msa_weights[(prefix, 0)]["trans_opm"]["op_lp_w"].shape[-1])
+    rt._fused_extra_opm_tile_model = macos_coreml.build_parameterized_opm_tile_proj_coreml(
+        s_contract=7,
+        tile_i=5,
+        num_res=n_res,
+        c_outer=c_outer,
+        c_z=c_z,
+        compute_precision=rt.compute_precision,
+        compute_units=rt.compute_units,
+    )
+    rt._extra_opm_s_contract = 7
+
+    msa_orig = msa_np.copy()
+    msa_mask_orig = msa_mask_np.copy()
+    pair_orig = pair_np.copy()
+    pair_mask_orig = pair_mask_np.copy()
+
+    tile_calls = []
+    real_tile_predict = rt._fused_extra_opm_tile_model.predict
+    def _counting_predict(feed):
+      tile_calls.append(feed["left_mat"].shape)
+      return real_tile_predict(feed)
+
+    with mock.patch.object(rt._fused_extra_opm_tile_model, "predict", side_effect=_counting_predict):
+      out_msa, out_pair = rt.run_extra_msa_block_fused(
+          prefix, 0, msa_np, msa_mask_np, pair_np, pair_mask_np
+      )
+
+    # 17 active rows / s_contract=7 -> 3 flushes (7, 7, 3); n_res=13 / tile_i=5 -> 3 tiles -> 9 calls.
+    self.assertEqual(len(tile_calls), 9)
+    np.testing.assert_allclose(out_msa, np.asarray(ref_active["msa"]), rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(out_pair, np.asarray(ref_active["pair"]), rtol=1e-3, atol=1e-4)
+    np.testing.assert_array_equal(msa_np, msa_orig)
+    np.testing.assert_array_equal(msa_mask_np, msa_mask_orig)
+    np.testing.assert_array_equal(pair_np, pair_orig)
+    np.testing.assert_array_equal(pair_mask_np, pair_mask_orig)
+
+    # Empty MSA mask: zero active rows -> 0 OPM tile calls, bias added once, divided by 1e-3.
+    empty_calls = []
+    def _counting_empty(feed):
+      empty_calls.append(feed["left_mat"].shape)
+      return real_tile_predict(feed)
+
+    msa_mask_empty_orig = msa_mask_empty.copy()
+    with mock.patch.object(rt._fused_extra_opm_tile_model, "predict", side_effect=_counting_empty):
+      out_msa_e, out_pair_e = rt.run_extra_msa_block_fused(
+          prefix, 0, msa_np, msa_mask_empty, pair_np, pair_mask_np
+      )
+    self.assertEqual(len(empty_calls), 0)
+    np.testing.assert_allclose(out_msa_e, np.asarray(ref_empty["msa"]), rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(out_pair_e, np.asarray(ref_empty["pair"]), rtol=1e-3, atol=1e-4)
+    np.testing.assert_array_equal(msa_np, msa_orig)
+    np.testing.assert_array_equal(msa_mask_empty, msa_mask_empty_orig)
+    np.testing.assert_array_equal(pair_np, pair_orig)
+    np.testing.assert_array_equal(pair_mask_np, pair_mask_orig)
+    rt.close()
 
 
 if __name__ == "__main__":
