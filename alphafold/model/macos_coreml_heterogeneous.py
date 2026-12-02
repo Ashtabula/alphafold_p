@@ -35,7 +35,8 @@ def _triangle_center_norm(left, right, scale, offset, tag):
                 y=offset, name=prefix+'_offset')
 
 
-def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=False, head_counts=None):
+def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=False, head_counts=None,
+             row_attn_tile=None, tri_attn_tile=None, opm_tile=None):
   mw, pw = weights
   S, N, C = m.shape
   heads = dict(row=mw['mr_fb_w'].shape[-1] if 'mr_fb_w' in mw else 8,
@@ -48,20 +49,20 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
   def linear(a, w, tag, bias=True):
     return (cm._mil_linear_param(a,w[tag+'_w'],w[tag+'_b']) if bias
             else mb.matmul(x=a,y=w[tag+'_w']))
-  def att(a, mask, w, tag, heads, bias=None):
+  def att(a, mask, w, tag, heads, bias=None, tile_size=None):
     B,L,_=a.shape;D=w[tag+'_q_w'].shape[-1]//heads
     q,k,v=[mb.transpose(x=mb.reshape(x=linear(a,w,tag+'_'+key,False),
         shape=[B,L,heads,D]),perm=[0,2,1,3]) for key in ('q','k','v')]
-    additive=mb.expand_dims(x=mb.mul(x=mb.sub(x=mask,y=np.float32(1)),
+    m_bias=mb.expand_dims(x=mb.mul(x=mb.sub(x=mask,y=np.float32(1)),
         y=np.float32(-cm.SOFTMAX_MASK_VALUE)),axes=[1,2])
-    if bias is not None:additive=mb.add(x=additive,y=bias)
-    out=cm._mil_sdpa_with_all_masked_mean(q,k,v,additive,mb.expand_dims(x=mask,axes=[1,2]))
+    out=cm._mil_tiled_sdpa_with_all_masked_mean(
+        q,k,v,m_bias,bias,mb.expand_dims(x=mask,axes=[1,2]),tile_size=tile_size)
     out=mb.reshape(x=mb.transpose(x=out,perm=[0,2,1,3]),shape=[B,L,heads*D])
     return linear(mb.mul(x=out,y=mb.sigmoid(x=linear(a,w,tag+'_g'))),w,tag+'_o')
   if stage=='row':
     a=ln(m,mw,'mr_qn');p=ln(z,mw,'mr_fn')
     bias=mb.expand_dims(x=mb.transpose(x=linear(p,mw,'mr_fb',False),perm=[2,0,1]),axes=[0])
-    return mb.add(x=m,y=att(a,mask,mw,'mr',heads['row'],bias))
+    return mb.add(x=m,y=att(a,mask,mw,'mr',heads['row'],bias,tile_size=row_attn_tile))
   if stage=='col':
     a=ln(mb.transpose(x=m,perm=[1,0,2]),mw,'mc_qn')
     if extra:
@@ -83,17 +84,14 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
     a=mb.relu(x=linear(ln(m,mw,'mt_ln'),mw,'mt_t1'))
     return mb.add(x=m,y=linear(a,mw,'mt_t2'))
   if stage=='opm':
-    a=ln(m,mw,'op_ln');mask3=mb.expand_dims(x=mask,axes=[-1]);co=mw['op_lp_w'].shape[-1]
+    a=ln(m,mw,'op_ln');mask3=mb.expand_dims(x=mask,axes=[-1])
     left=mb.mul(x=linear(a,mw,'op_lp'),y=mask3);right=mb.mul(x=linear(a,mw,'op_rp'),y=mask3)
-    left=mb.reshape(x=mb.transpose(x=left,perm=[1,2,0]),shape=[N*co,S])
-    outer=mb.matmul(x=left,y=mb.reshape(x=right,shape=[S,N*co]))
-    outer=mb.reshape(x=outer,shape=[N,co,N,co])
-    outer=mb.reshape(x=mb.transpose(x=outer,perm=[0,2,1,3]),shape=[N,N,co*co])
-    if partial_opm:return mb.matmul(x=outer,y=mw['op_ow'])
-    out=cm._mil_linear_param(outer,mw['op_ow'],mw['op_ob'])
-    denom=mb.matmul(x=mask,y=mask,transpose_x=True)
-    denom=mb.expand_dims(x=mb.add(x=denom,y=np.float32(1e-3)),axes=[-1])
-    return mb.add(x=z,y=mb.real_div(x=out,y=denom))
+    proj=cm._mil_tiled_opm_projection(left,right,mw['op_ow'],tile_size=opm_tile)
+    if partial_opm:return proj
+    out=mb.add(x=proj,y=mw['op_ob'],name='stable_opm_bias')
+    denom=mb.matmul(x=mask,y=mask,transpose_x=True,name='stable_opm_norm')
+    denom=mb.expand_dims(x=mb.add(x=denom,y=np.float32(1e-3),name='stable_opm_eps'),axes=[-1],name='stable_opm_norm3')
+    return mb.add(x=z,y=mb.real_div(x=out,y=denom,name='stable_opm_div'))
   if stage=='tri_mul':
     for tag in ('tmo','tmi'):
       a=ln(z,pw,tag+'_ln');mask3=mb.expand_dims(x=pmask,axes=[-1])
@@ -110,7 +108,7 @@ def emit_hwc(m, mask, z, pmask, weights, stage, *, partial_opm=False, extra=Fals
       pm=mb.transpose(x=pmask,perm=[1,0]) if tag=='tae' else pmask
       a=ln(pa,pw,tag+'_qn')
       bias=mb.expand_dims(x=mb.transpose(x=linear(a,pw,tag+'_fb',False),perm=[2,0,1]),axes=[0])
-      update=att(a,pm,pw,tag,heads['tri_end' if tag=='tae' else 'tri_start'],bias)
+      update=att(a,pm,pw,tag,heads['tri_end' if tag=='tae' else 'tri_start'],bias,tile_size=tri_attn_tile)
       if tag=='tae':update=mb.transpose(x=update,perm=[1,0,2])
       z=mb.add(x=z,y=update)
     return z
@@ -123,7 +121,8 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
                 runtime_weights=False,extra=False,precision=ct.precision.FLOAT16,
                 io_dtype=np.float32, weight_dtype=np.float32, pair_io_dtype=None,
                 compute_units=ct.ComputeUnit.CPU_AND_GPU, strip_unused_inputs=False,
-                msa_lowering='manual', head_counts=None):
+                msa_lowering='manual', head_counts=None,
+                row_attn_tile=None, tri_attn_tile=None, opm_tile=None):
   if io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported I/O dtype')
   pair_io_dtype=io_dtype if pair_io_dtype is None else pair_io_dtype
   if pair_io_dtype not in (np.float16,np.float32):raise ValueError('Unsupported Pair I/O dtype')
@@ -182,18 +181,22 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
         out=[mb.add(x=m,y=cm._mil_linear_param(a,mw['mt_t2_w'],mw['mt_t2_b']))]
       elif stage in ('opm_pair','opm_tri'):
         for sub in ('opm','tri_mul','tri_attn')+ (('pt',) if stage=='opm_pair' else ()):
-          z=emit_hwc(m,mask,z,pmask,(mw,pw),sub,head_counts=head_counts)
+          z=emit_hwc(m,mask,z,pmask,(mw,pw),sub,head_counts=head_counts,
+                     row_attn_tile=row_attn_tile,tri_attn_tile=tri_attn_tile,opm_tile=opm_tile)
         out=[z]
-      elif stage=='opm_partial':out=[emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=True)]
+      elif stage=='opm_partial':
+        out=[emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=True,opm_tile=opm_tile)]
       elif stage=='row_col':
-        m=emit_hwc(m,mask,z,pmask,(mw,pw),'row',head_counts=head_counts)
+        m=emit_hwc(m,mask,z,pmask,(mw,pw),'row',head_counts=head_counts,row_attn_tile=row_attn_tile)
         out=[emit_hwc(m,mask,z,pmask,(mw,pw),'col',head_counts=head_counts)]
       elif stage in ('msa_opm','msa_partial_opm','msa_opm_tri_mul'):
         m=emit_hwc(m,mask,z,pmask,(mw,pw),'msa')
-        z=emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=stage=='msa_partial_opm')
+        z=emit_hwc(m,mask,z,pmask,(mw,pw),'opm',partial_opm=stage=='msa_partial_opm',opm_tile=opm_tile)
         if stage=='msa_opm_tri_mul':z=emit_hwc(m,mask,z,pmask,(mw,pw),'tri_mul')
         out=[m,z]
-      else:out=[emit_hwc(m,mask,z,pmask,(mw,pw),stage,extra=extra,head_counts=head_counts)]
+      else:
+        out=[emit_hwc(m,mask,z,pmask,(mw,pw),stage,extra=extra,head_counts=head_counts,
+                      row_attn_tile=row_attn_tile,tri_attn_tile=tri_attn_tile,opm_tile=opm_tile)]
     else:
       norm='legacy' if precision==ct.precision.FLOAT32 and compute_units==ct.ComputeUnit.CPU_ONLY else 'native'
       pack=lambda a:mb.expand_dims(x=mb.transpose(x=a,perm=[2,0,1]),axes=[0])
@@ -213,7 +216,7 @@ def build_stage(num_seq,num_res,weights,stage,*,backend='hwc',row_chunk=None,col
   program.add_function('main',f)
   if precision == ct.precision.FLOAT16:
     precision = ct.transform.FP16ComputePrecision(
-        op_selector=lambda op: not op.name.startswith('stable_triangle_'))
+        op_selector=lambda op: not op.name.startswith(('stable_triangle_', 'stable_opm_')))
   return ct.convert(program,convert_to='mlprogram',minimum_deployment_target=ct.target.macOS15,
       inputs=[ct.TensorType(name=k,dtype=io_dtype if k=='msa_act' else pair_io_dtype if k=='pair_act' else np.float32 if k in ('msa_mask','pair_mask') else weight_dtype)
               for k in inputs],outputs=[ct.TensorType(name=n,dtype=dtype) for n,dtype in zip(names,output_dtypes)],

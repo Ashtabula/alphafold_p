@@ -94,6 +94,11 @@ def select_dependency(assets, builds, explicit=None):
         from scripts.local_bridge_activation import verify_install
         verify_install(managed,'stock'); verify_install(managed,'native')
         return managed
+    if explicit is not None and (Path(explicit).expanduser().resolve()/'activation.json').is_file():
+        from scripts.local_bridge_activation import verify_install
+        target = Path(explicit).expanduser().resolve()
+        verify_install(target,'stock'); verify_install(target,'native')
+        return target
     candidates = []
     if explicit or os.environ.get('ALPHAFOLD_BRIDGE_BUILD_ROOT'):
         candidates.append(Path(explicit or os.environ['ALPHAFOLD_BRIDGE_BUILD_ROOT']).expanduser())
