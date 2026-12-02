@@ -13,7 +13,9 @@ import time
 def _copy(source, log, destination):
   with source:
     while True:
-      block = source.read(65536)
+      # BufferedReader.read waits for the entire request or EOF; read1 forwards
+      # each available native write while long predictions are still running.
+      block = source.read1(65536)
       if not block:
         break
       log.write(block)
@@ -112,6 +114,3 @@ def supervise(argv, cwd, env, directory, *, pass_fds=()):
       target_exit_verified=process.poll() is not None,
       streams_closed=out.closed and err.closed and process.stdout.closed and process.stderr.closed,
       oom_evidence=None, resource_reclassification=False)
-
-# 2026-12-01 change: supervise accepts optional inherited checkout lock file
-# descriptors so an active benchmark child continues to exclude uninstall.

@@ -1,9 +1,5 @@
-"""Project-owned bootstrap and uninstall; launcher requires only CPython 3.8+.
-
-No global package install, shell modification, or system Python replacement.
-"""
+"""Clone-owned installation; stdlib-only, bootstrap Python 3.8+."""
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -12,202 +8,277 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
+import time
 import urllib.request
-import zipfile
+import uuid
 
-ROOT = Path(__file__).resolve().parents[1]
-MANAGED = ROOT / '.alphafold'
-OWNER = 'alphafold-managed-install-v1'
-UV_VERSION = '0.8.22'
-UV_WHEELS = {
-    ('darwin', 'arm64'): ('macosx_11_0_arm64', '6706b782ad75662df794e186d16b9ffa4946d57c88f21d0eadfd43425794d1b0'),
-    ('linux', 'x86_64'): ('manylinux_2_17_x86_64.manylinux2014_x86_64', '8efec4ef5acddc35f0867998c44e0b15fc4dace1e4c26d01443871a2fbb04bf6'),
-    ('linux', 'aarch64'): ('manylinux_2_17_aarch64.manylinux2014_aarch64.musllinux_1_1_aarch64', 'd6a33bd5309f8fb77d9fc249bb17f77a23426e6153e43b03ca1cd6640f0a423d'),
-}
-PARAMS_URL = 'https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar'
-PARAMS_SHA = '36d4b0220f3c735f3296d301152b738c9776d16981d054845a68a1370b26cfe3'
-STEREO_SHA = '24510899eeb49167cffedec8fa45363a4d08279c0c637a403b452f7d0ac09451'
-STEREO_URLS = (
-    'https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt',
-    'https://raw.githubusercontent.com/sokrypton/alphafold/main/alphafold/common/stereo_chemical_props.txt',
-)
-LOCK_FD = None
+OWNED = ('env','python','downloads','bridge','cache','tmp','logs','assets')
 
 
 def digest(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as f:
-        for block in iter(lambda: f.read(8*1024**2), b''): h.update(block)
+        for block in iter(lambda:f.read(1024*1024),b''):
+            h.update(block)
     return h.hexdigest()
 
 
-def save(path, obj):
-    path = Path(path); tmp = path.with_suffix(path.suffix+'.tmp')
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True)+'\n'); tmp.replace(path)
+def save(path,value):
+    tmp = path.with_suffix('.pending')
+    tmp.write_text(json.dumps(value,indent=2)+'\n'); tmp.replace(path)
 
 
-def owner_record(root):
-    return {'owner': OWNER, 'checkout': str(Path(root).resolve())}
-
-
-def managed_root(root=ROOT, create=False):
-    root = Path(root).resolve(); path = root/'.alphafold'
-    if path.is_symlink(): raise ValueError('Refusing a symlinked .alphafold installation')
-    if path.exists():
-        marker = path/'owner.json'
-        if not path.is_dir() or not marker.is_file() or marker.is_symlink() or json.loads(marker.read_text()) != owner_record(root): raise ValueError('Refusing an unowned or moved .alphafold directory; inspect it manually')
-    elif create:
-        path.mkdir(mode=0o700); save(path/'owner.json', owner_record(root))
-    return path
+def host_key():
+    key = platform.system()+'-'+platform.machine()
+    if key not in ('Darwin-arm64','Linux-x86_64'):
+        raise ValueError('Unsupported OS/architecture %s; supported: macOS arm64, Linux/WSL x86_64 CUDA' % key)
+    return key
 
 
 @contextlib.contextmanager
-def operation_lock(root=ROOT):
-    """Lock the checkout directory itself, leaving no lock file to uninstall."""
-    global LOCK_FD
-    previous = LOCK_FD; fd = os.open(str(Path(root).resolve()), os.O_RDONLY)
-    try:
-        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: raise RuntimeError('Another install, benchmark or uninstall is active in this checkout')
-        LOCK_FD = fd
-        yield
-    finally:
-        LOCK_FD = previous; os.close(fd)
-
-
-def inherited_lock():
-    return () if LOCK_FD is None else (LOCK_FD,)
-
-
-def platform_key():
-    osname, machine = sys.platform, platform.machine().lower()
-    if osname == 'darwin' and machine == 'x86_64':
+def installation_lock(root):
+    # The source inode survives uninstall, avoiding the unlink/recreate race
+    # of a lock inside the deleted directory. No process is killed.
+    import fcntl
+    with (root/'run.py').open('rb') as lock:
         try:
-            if subprocess.check_output(['/usr/sbin/sysctl','-n','hw.optional.arm64'], text=True).strip() == '1': machine = 'arm64'
-        except (OSError, subprocess.SubprocessError): pass
-    if (osname, machine) not in UV_WHEELS: raise RuntimeError('Supported hosts: Apple Silicon macOS, Linux/WSL2 x86_64 or aarch64 with NVIDIA CUDA; no native Windows')
-    return osname, machine
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Installation or benchmark is active; retry after it exits')
+        try:
+            yield lock.fileno()
+        finally:
+            # Closing releases the flock after the last inherited child exits.
+            # Explicit LOCK_UN would also unlock a still-running child.
+            pass
 
 
-def subprocess_env(managed, scratch=None):
-    managed = Path(managed); scratch = Path(scratch or managed/'scratch'); scratch.mkdir(parents=True, exist_ok=True)
-    env = {k:v for k,v in os.environ.items() if not k.startswith(('LOOP_','UV_','PIP_')) and k not in ('PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','CONDA_PREFIX','LD_PRELOAD','DYLD_INSERT_LIBRARIES','ALPHAFOLD_DIRECT_CONFIG','ALPHAFOLD_BRIDGE_BUILD_ROOT')}
-    dirs = {'HOME':managed/'home', 'XDG_CACHE_HOME':managed/'cache', 'XDG_DATA_HOME':managed/'data', 'XDG_CONFIG_HOME':managed/'config', 'XDG_STATE_HOME':managed/'state', 'UV_CACHE_DIR':managed/'uv-cache', 'UV_PYTHON_INSTALL_DIR':managed/'python', 'UV_PYTHON_BIN_DIR':managed/'bin', 'UV_TOOL_DIR':managed/'tools', 'UV_TOOL_BIN_DIR':managed/'bin', 'PIP_CACHE_DIR':managed/'pip-cache', 'PYTHONPYCACHEPREFIX':managed/'pycache', 'TMPDIR':scratch/'tmp', 'TMP':scratch/'tmp', 'TEMP':scratch/'tmp', 'MPLCONFIGDIR':scratch/'matplotlib', 'CLANG_MODULE_CACHE_PATH':scratch/'clang-cache', 'SWIFT_MODULECACHE_PATH':scratch/'swift-cache'}
-    for key, path in dirs.items(): path.mkdir(parents=True, exist_ok=True); env[key] = str(path)
-    env.update(UV_NO_CONFIG='1', UV_NO_MODIFY_PATH='1', PIP_CONFIG_FILE=os.devnull, PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', MPLBACKEND='Agg', JAX_ENABLE_COMPILATION_CACHE='false', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+def lock_fds(root,env):
+    value = env.get('ALPHAFOLD_INSTALL_LOCK_FD')
+    if value is None: return ()
+    fd = int(value)
+    expected = (root/'run.py').stat(); actual = os.fstat(fd)
+    if (expected.st_dev,expected.st_ino) != (actual.st_dev,actual.st_ino):
+        raise ValueError('Invalid inherited installation lock')
+    return (fd,)
+
+
+def ownership(root,create=False):
+    root = root.resolve(); managed = root/'.alphafold'
+    if managed.is_symlink():
+        raise ValueError('Refusing symlink installation root')
+    if not managed.exists():
+        if not create:
+            return None
+        managed.mkdir()
+        save(managed/'ownership.json',dict(version=1,project=str(root),install_id=uuid.uuid4().hex,owned=list(OWNED),state='preparing'))
+    if (managed/'ownership.json').is_symlink():
+        raise ValueError('Refusing symlink ownership manifest')
+    record = json.loads((managed/'ownership.json').read_text())
+    if record.get('version') != 1 or record.get('project') != str(root) or record.get('owned') != list(OWNED) or not isinstance(record.get('install_id'),str):
+        raise ValueError('Invalid installation ownership; no paths removed')
+    allowed = set(OWNED)|{'ownership.json','ownership.pending','installation.json','installation.pending'}
+    if any(p.name not in allowed for p in managed.iterdir()):
+        raise ValueError('Unowned entries in installation root; no paths removed')
+    if any((managed/name).is_symlink() for name in allowed):
+        raise ValueError('Symlink installation entry; no paths removed')
+    return record
+
+
+def isolated_env(managed):
+    env = {k:v for k,v in os.environ.items() if not k.startswith(('PYTHON','PIP_','UV_','ALPHAFOLD_','LOOP_')) and k not in ('VIRTUAL_ENV','CONDA_PREFIX','LD_PRELOAD','DYLD_INSERT_LIBRARIES')}
+    env.update(PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK='1',MPLBACKEND='Agg')
+    for key,name in [('TMPDIR','tmp'),('TMP','tmp'),('TEMP','tmp'),('PIP_CACHE_DIR','cache/pip'),('XDG_CACHE_HOME','cache'),('MPLCONFIGDIR','cache/matplotlib'),('CLANG_MODULE_CACHE_PATH','cache/clang'),('SWIFT_MODULECACHE_PATH','cache/swift')]:
+        path = managed/name; path.mkdir(parents=True,exist_ok=True); env[key] = str(path)
     return env
 
 
-def run(args, env, cwd=ROOT, capture=False):
-    print('+', ' '.join(str(a) for a in args), flush=True)
-    result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, check=True, text=True, stdout=subprocess.PIPE if capture else None, pass_fds=inherited_lock())
-    return result.stdout if capture else result
+def download(path,pin):
+    if path.exists():
+        if digest(path) != pin['sha256']:
+            raise ValueError('Cached download hash mismatch: '+str(path))
+        return
+    partial = path.with_suffix('.partial')
+    print('Downloading verified artifact:',pin['url'],flush=True)
+    offset = partial.stat().st_size if partial.is_file() else 0
+    headers = {'User-Agent':'alphafold-installer'}
+    if offset: headers['Range'] = 'bytes=%s-' % offset
+    request = urllib.request.Request(pin['url'],headers=headers)
+    with urllib.request.urlopen(request,timeout=120) as response:
+        resumed = response.status == 206
+        if resumed and not response.headers.get('Content-Range','').startswith('bytes %s-' % offset):
+            raise ValueError('Unexpected download range response')
+        with partial.open('ab' if resumed else 'wb') as out:
+            shutil.copyfileobj(response,out)
+    if digest(partial) != pin['sha256']:
+        raise ValueError('Downloaded artifact hash mismatch: '+str(partial))
+    partial.replace(path)
 
 
-def download(url, target, expected):
-    target = Path(target); target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file():
-        if digest(target) != expected: raise ValueError('Existing download hash mismatch: '+str(target))
-        return target
-    partial = target.with_suffix(target.suffix+'.partial'); h = hashlib.sha256(); size = 0; next_log = 128*1024**2
-    print('Downloading', url, flush=True)
-    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'AlphaFold-managed-install/1'}), timeout=120) as src, partial.open('wb') as out:
-        for block in iter(lambda: src.read(8*1024**2), b''):
-            out.write(block); h.update(block); size += len(block)
-            if size >= next_log: print('Downloaded %.1f MiB' % (size/1024**2), flush=True); next_log += 128*1024**2
-    if h.hexdigest() != expected: raise ValueError('Download SHA256 mismatch: '+url)
-    partial.replace(target); return target
+def extract_python(archive,destination):
+    import posixpath
+    with tarfile.open(archive) as tar:
+        entries = tar.getmembers(); total = 0; names = set()
+        links = set(m.name.rstrip('/') for m in entries if m.issym())
+        for m in entries:
+            p = Path(m.name); total += m.size
+            if p.is_absolute() or '..' in p.parts or not p.parts or p.parts[0] != 'python' or not (m.isfile() or m.isdir() or m.issym()) or total > 1024**3 or m.name in names or any(str(parent) in links for parent in p.parents):
+                raise ValueError('Unsafe interpreter archive')
+            names.add(m.name)
+            if m.issym():
+                target = posixpath.normpath(posixpath.join(str(p.parent),m.linkname))
+                if m.linkname.startswith('/') or not target.startswith('python/'):
+                    raise ValueError('Escaping interpreter symlink')
+        destination.mkdir(exist_ok=False)
+        for m in entries:
+            if not m.issym() and not m.name.endswith('.pyc'): tar.extract(m,destination)
+        for m in entries:
+            if m.issym(): tar.extract(m,destination)
 
 
-def uv_binary(managed, key, env, offline=False):
-    tag, expected = UV_WHEELS[key]; name = 'uv-'+UV_VERSION+'-py3-none-'+tag+'.whl'; binary = managed/'bin/uv'; receipt = managed/'uv.json'
-    if binary.is_file() and receipt.is_file():
-        obj = json.loads(receipt.read_text())
-        if obj.get('wheel_sha256') != expected or obj.get('binary_sha256') != digest(binary): raise ValueError('Managed uv integrity mismatch')
-        return binary
-    if offline: raise FileNotFoundError('Managed uv unavailable in offline mode')
-    with urllib.request.urlopen('https://pypi.org/pypi/uv/'+UV_VERSION+'/json', timeout=60) as src: data = json.load(src)
-    wheel = next((item for item in data['urls'] if item['filename'] == name), None)
-    if not wheel or wheel['digests']['sha256'] != expected: raise ValueError('Pinned uv wheel identity mismatch')
-    archive = download(wheel['url'], managed/'downloads'/name, expected)
-    with zipfile.ZipFile(archive) as z:
-        paths = [p for p in z.namelist() if p.endswith('.data/scripts/uv')]
-        if len(paths) != 1: raise ValueError('Expected one uv executable in wheel')
-        with z.open(paths[0]) as src, binary.open('wb') as dst: shutil.copyfileobj(src, dst)
-    binary.chmod(0o755); run([binary,'--version'],env); save(receipt, {'wheel_sha256':expected,'binary_sha256':digest(binary),'version':UV_VERSION}); return binary
+def select_python(root,key,force_managed=False):
+    managed = root/'.alphafold'
+    pin = json.loads((root/'scripts/interpreters.json').read_text())[key]
+    desired = tuple(int(x) for x in pin['version'].split('.')[:2])
+    if not force_managed and platform.python_implementation() == 'CPython' and sys.version_info[:2] == desired:
+        return Path(sys.executable)
+    archive = managed/'downloads/python.tar.gz'; download(archive,pin)
+    destination = managed/'python'; python = destination/'python/bin/python3'
+    if not python.is_file():
+        if destination.exists():
+            raise ValueError('Incomplete interpreter extraction; uninstall and retry')
+        staging = managed/'tmp'; staging.mkdir(exist_ok=True)
+        pending = staging/('python-'+uuid.uuid4().hex)
+        extract_python(archive,pending)
+        pending.replace(destination)
+    verify_python(managed,pin)
+    return python
 
 
-def install_recipe(key):
-    paths = ['requirements-managed-macos.txt','scripts/managed_bridge.py','scripts/native_main_stack.inc'] if key[0]=='darwin' else ['requirements-managed-cuda.txt']
-    return {p:digest(ROOT/p) for p in paths}
+def verify_python(managed,pin):
+    archive = managed/'downloads/python.tar.gz'
+    if digest(archive) != pin['sha256']:
+        raise ValueError('Interpreter archive integrity changed')
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            path = managed/'python'/member.name
+            # CPython/ensurepip may regenerate bytecode with installation paths.
+            # Admit only pinned source and native bytes; never execute writable
+            # cached bytecode in lieu of verifying its corresponding source.
+            if member.isfile() and member.name.endswith('.pyc'): continue
+            if member.issym():
+                if not path.is_symlink() or os.readlink(path) != member.linkname:
+                    raise ValueError('Interpreter symlink changed: '+str(path))
+            elif member.isfile():
+                if path.is_symlink(): raise ValueError('Interpreter file replaced with link')
+                h = hashlib.sha256()
+                stream = tar.extractfile(member)
+                for block in iter(lambda:stream.read(1024*1024),b''): h.update(block)
+                if digest(path) != h.hexdigest(): raise ValueError('Interpreter file changed: '+str(path))
+            elif member.isdir() and (path.is_symlink() or not path.is_dir()):
+                raise ValueError('Interpreter directory changed: '+str(path))
+    for directory,dirs,files in os.walk(str(managed/'python'),followlinks=False):
+        for name in files:
+            if name.endswith('.pyc'): (Path(directory)/name).unlink()
 
 
-def ensure_environment(managed, offline=False):
-    key = platform_key(); mac = key[0]=='darwin'; minor = '3.12' if mac else '3.11'; env = subprocess_env(managed); build = managed/'install'; venv = build/'cleanroom/venv'; python = venv/'bin/python'; marker = build/'installation.json'; recipe = install_recipe(key)
-    if marker.is_file():
-        obj = json.loads(marker.read_text())
-        if obj.get('recipe') != recipe or obj.get('platform') != list(key) or obj.get('python_minor') != minor or not python.is_file(): raise RuntimeError('Managed installation recipe changed; run.py uninstall then install again')
-        if mac:
-            from scripts.managed_bridge import verify_managed_native
-            verify_managed_native(build)
-        print('Reusing managed Python', python, flush=True); return build,python
-    if offline: raise FileNotFoundError('No completed managed environment; cannot install in offline mode')
-    if mac:
-        run(['/usr/bin/xcrun','--find','clang'],env)
-    uv = uv_binary(managed,key,env); venv.parent.mkdir(parents=True, exist_ok=True)
-    if not python.is_file(): run([uv,'venv','--managed-python','--python',minor,venv],env)
-    version = run([python,'-c','import sys,platform; print(str(sys.version_info.major)+"."+str(sys.version_info.minor)); print(platform.machine())'],env,capture=True).splitlines()
-    if version != [minor,key[1]]: raise RuntimeError('Managed interpreter version/architecture mismatch: '+repr(version))
-    req = ROOT/('requirements-managed-macos.txt' if mac else 'requirements-managed-cuda.txt')
-    run([uv,'pip','install','--python',python,'--index-url','https://pypi.org/simple','--link-mode','copy','-r',req],env)
-    run([uv,'pip','check','--python',python],env); freeze = run([uv,'pip','freeze','--python',python],env,capture=True); (build/'requirements-installed.txt').write_text(freeze)
-    if mac: run([python,ROOT/'scripts/managed_bridge.py','build',build],env)
-    smoke = 'import sys, numpy, jax, jaxlib, haiku, tensorflow, openmm, pdbfixer; from alphafold.model import model; print(sys.version, jax.__version__, tensorflow.__version__)'
-    # CPU import probe verifies Python dependencies, not CUDA/ANE availability.
-    run([python,'-B','-c',smoke],dict(env,JAX_PLATFORMS='cpu'))
-    save(marker, {'status':'INSTALLED','platform':list(key),'python_minor':minor,'recipe':recipe,'python':str(python),'freeze_sha256':digest(build/'requirements-installed.txt')}); return build,python
+def source_identity(root,key):
+    paths = ['scripts/managed_install.py','scripts/interpreters.json','scripts/requirements-%s.lock' % key]
+    if key.startswith('Darwin'):
+        paths += ['scripts/local_bridge.py','scripts/local_bridge_activation.py','scripts/install_macos_bridge.py']
+        paths += [str(p.relative_to(root)) for p in sorted((root/'scripts/bridge_recipe').iterdir()) if p.is_file()]
+    return {p:digest(root/p) for p in paths}
 
 
-def stage_stereo(managed, builds, offline=False):
-    target = ROOT/'alphafold/common/stereo_chemical_props.txt'
-    if target.is_file(): return target  # Existing owner data are never modified.
-    if target.is_symlink(): raise ValueError('Existing stereo properties link is broken; inspect it manually')
-    local = managed/'assets/stereo_chemical_props.txt'; local.parent.mkdir(parents=True,exist_ok=True)
-    if not local.is_file():
-        for build in builds:
-            for p in (build/'stereo_chemical_props.txt',build/'gfp_inputs/stereo_chemical_props.txt'):
-                if p.is_file() and digest(p)==STEREO_SHA: shutil.copyfile(p,local); break
-            if local.is_file(): break
-    if not local.is_file():
-        if offline: raise FileNotFoundError('Missing stereo properties in offline mode')
-        errors=[]
-        for url in STEREO_URLS:
-            try: download(url,local,STEREO_SHA); break
-            except Exception as exc: errors.append(repr(exc)); print(exc,flush=True)
-        if not local.is_file(): raise RuntimeError('Stereo chemistry data unavailable: '+'; '.join(errors))
-    if digest(local)!=STEREO_SHA: raise ValueError('Stereo chemistry reference hash mismatch')
-    target.symlink_to(local); return target
+def install_chemistry(managed):
+    directory = managed/'assets'; directory.mkdir(exist_ok=True)
+    pin = dict(url='https://raw.githubusercontent.com/sokrypton/alphafold/44a144b1590956e80e95badb7c29bf9df49659c1/alphafold/common/stereo_chemical_props.txt',
+               sha256='24510899eeb49167cffedec8fa45363a4d08279c0c637a403b452f7d0ac09451')
+    download(directory/'stereo_chemical_props.txt',pin)
+    save(directory/'chemistry-provenance.json',pin)
 
 
-def mark_results(path, root=ROOT):
-    save(Path(path)/'.alphafold-generated.json',owner_record(root))
+def ensure(root,backend,force_managed=False,runner=None,lock_fd=None):
+    root = root.resolve(); key = host_key(); managed = root/'.alphafold'
+    owner = ownership(root,create=True); env = isolated_env(managed)
+    if lock_fd is not None: env['ALPHAFOLD_INSTALL_LOCK_FD'] = str(lock_fd)
+    logs = managed/'logs'; logs.mkdir(exist_ok=True); log = logs/('install-%s.json' % time.time_ns())
+    record = dict(status='FAIL',gates={},commands=[],caller=sys.version,backend=backend,
+                  storage_before={p:shutil.disk_usage(p)._asdict() for p in ('/',str(root))},
+                  temporary_paths={k:env[k] for k in ('TMPDIR','PIP_CACHE_DIR','CLANG_MODULE_CACHE_PATH','SWIFT_MODULECACHE_PATH')})
+    def run(label,argv):
+        print(label,flush=True)
+        out = logs/(label+'-%s.stdout' % time.time_ns()); err = out.with_suffix('.stderr')
+        with out.open('wb') as o,err.open('wb') as e:
+            code = subprocess.call(argv,cwd=str(root),env=env,stdout=o,stderr=e,pass_fds=lock_fds(root,env))
+        record['commands'].append(dict(argv=[str(x) for x in argv],exit_code=code,stdout=str(out),stderr=str(err),streams_closed=True))
+        if code: raise RuntimeError('%s exit %s; see %s' % (label,code,err))
+    execute = runner or run
+    try:
+        identity = source_identity(root,key); python = managed/'env/bin/python'; installed = managed/'installation.json'
+        if installed.is_file():
+            state = json.loads(installed.read_text())
+            if state.get('status') != 'PASS' or state.get('source') != identity:
+                raise ValueError('Installation/source changed; uninstall then reinstall')
+            if (managed/'python').exists():
+                verify_python(managed,json.loads((root/'scripts/interpreters.json').read_text())[key])
+            execute('reuse-smoke',[str(python),'-I','-B',str(root/'scripts/installation_smoke.py'),'--managed',str(managed)])
+            record.update(status='PASS',gates=dict(valid_install_reused=True))
+            print('Reusing verified local installation; no download or rebuild',flush=True)
+            return python
+        (managed/'downloads').mkdir(exist_ok=True); base = select_python(root,key,force_managed)
+        if not python.is_file():
+            execute('venv',[str(base),'-I','-B','-m','venv','--without-pip',str(managed/'env')])
+        # ensurepip internally launches Python again. With -I it drops the
+        # bytecode environment flag in that child. A scrubbed environment plus
+        # -s disables user sites while propagating PYTHONDONTWRITEBYTECODE.
+        execute('ensurepip',[str(python),'-s','-B','-m','ensurepip','--upgrade','--default-pip'])
+        execute('dependencies',[str(python),'-I','-B','-m','pip','install','--only-binary=:all:','--index-url','https://pypi.org/simple','--require-hashes','-r',str(root/('scripts/requirements-%s.lock' % key)),'--report',str(logs/'pip-install.json')])
+        execute('pip-check',[str(python),'-I','-B','-m','pip','check'])
+        install_chemistry(managed)
+        execute('dependency-imports',[str(python),'-I','-B',str(root/'scripts/installation_smoke.py'),'--managed',str(managed),'--dependencies-only'])
+        if key.startswith('Darwin'):
+            execute('bridge-install',[str(python),'-I','-B',str(root/'scripts/install_macos_bridge.py'),'--work',str(managed/'bridge')])
+        execute('imports',[str(python),'-I','-B',str(root/'scripts/installation_smoke.py'),'--managed',str(managed)])
+        record.update(status='PASS',gates=dict(isolated_environment=True,hash_locked_dependencies=True,pip_check=True,backend_imports=True))
+        save(installed,dict(status='PASS',source=identity,install_id=owner['install_id'],key=key))
+        print('Installation ready:',python,flush=True); return python
+    except Exception as exc:
+        record['error'] = repr(exc); raise
+    finally:
+        record['storage_after'] = {p:shutil.disk_usage(p)._asdict() for p in ('/',str(root))}; save(log,record)
 
 
-def uninstall(root=ROOT, purge_results=False):
-    root = Path(root).resolve(); managed = managed_root(root); stereo = root/'alphafold/common/stereo_chemical_props.txt'
-    if managed.exists() and stereo.is_symlink() and stereo.resolve() == managed/'assets/stereo_chemical_props.txt': stereo.unlink(); print('Removed managed chemistry link', flush=True)
-    if managed.exists(): shutil.rmtree(managed); print('Removed',managed,flush=True)
-    else: print('No managed environment installed',flush=True)
-    if purge_results:
-        results = root/'benchmark_results'
-        if results.is_symlink(): raise ValueError('Refusing symlinked results directory')
-        if results.is_dir():
-            for path in results.iterdir():
-                marker = path/'.alphafold-generated.json'
-                if not path.is_symlink() and path.is_dir() and marker.is_file() and not marker.is_symlink():
-                    try: owned=json.loads(marker.read_text())==owner_record(root)
-                    except (OSError,ValueError): owned=False
-                    if owned: shutil.rmtree(path); print('Removed result',path,flush=True)
-            if not any(results.iterdir()): results.rmdir()
-    else: print('Preserved benchmark_results and external assets; use uninstall --purge-results for this installer\'s generated runs',flush=True)
-    return 0
+def uninstall(root,dry_run=False,purge_results=False):
+    root = root.resolve(); managed = root/'.alphafold'; owner = ownership(root); results = []
+    result_root = root/'benchmark_results'
+    if not result_root.is_symlink() and result_root.is_dir():
+        for path in result_root.iterdir():
+            marker = path/'.alphafold-result.json'
+            if path.is_dir() and not path.is_symlink() and marker.is_file() and not marker.is_symlink():
+                data = json.loads(marker.read_text())
+                if data.get('project') == str(root) and data.get('kind') == 'alphafold-results': results.append(path)
+    planned = ([managed] if owner else [])+(results if purge_results else [])
+    # Earlier runs placed native model caches and temp directories alongside
+    # retained reports. They are software scratch, not benchmark evidence.
+    # Only marked clone-owned result directories with a matching job are eligible.
+    if not purge_results:
+        for result in results:
+            for target in result.iterdir():
+                jobpath = target/'job.json'
+                if target.is_symlink() or not target.is_dir() or not jobpath.is_file() or jobpath.is_symlink(): continue
+                job = json.loads(jobpath.read_text())
+                if job.get('out') != str(target): continue
+                for name in ('coreml_cache','tmp','cache','matplotlib','scratch'):
+                    path = target/name
+                    if path.is_symlink(): raise ValueError('Refusing symlink result scratch')
+                    if path.is_dir(): planned.append(path)
+    for path in planned:
+        size = sum(p.lstat().st_size for p in path.rglob('*') if not p.is_symlink() and p.is_file())
+        print('%s %s (%s bytes)' % ('Would remove' if dry_run else 'Removing',path,size))
+    print('Preserved: source, external assets, unowned results%s. OS-managed Core ML caches are outside installer ownership.' % ('' if purge_results else ', owned benchmark results'))
+    if not dry_run:
+        if not shutil.rmtree.avoids_symlink_attacks: raise RuntimeError('Platform lacks symlink-safe directory removal')
+        for path in planned: shutil.rmtree(path)
+    return planned

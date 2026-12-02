@@ -2,19 +2,62 @@
 
 # AlphaFold
 
-## Apple Silicon and CUDA benchmark launcher
+## Standalone benchmark installation
 
-This community-modified AlphaFold 2 implementation includes a checkout-local installer and a benchmark entry point for Apple Silicon (Core ML GPU or ANE+GPU hybrid) and Linux/WSL2 NVIDIA CUDA. The original AlphaFold license, citations and upstream documentation below are retained.
-
-Clone this repository into any directory and run:
-
-```bash
+```sh
+git clone https://github.com/Ashtabula/alphafold_p.git
+cd alphafold_p
 python3 run.py
 ```
 
-The launcher accepts Python 3.8+ for bootstrap and creates its own compatible runtime. Use `python3 run.py install` to prepare without inference, `python3 run.py --device npu --target all` for the Apple hybrid route, or `python3 run.py --device gpu --target all` for GPU. Use `python3 run.py uninstall` to remove the checkout-owned installation while retaining benchmark results. No particular Git account or repository name is required. External asset reuse is explicit via `--reuse-root`; no parent-directory or mounted-volume discovery is performed. See [BENCHMARK.md](BENCHMARK.md) for hardware prerequisites, detailed installation, timing methodology and distribution guidance. The managed installer still requires fresh hardware validation; the historical results are not a guarantee of every accelerator or protein size.
+Choose GPU or NPU and GFP/500/1000/1500/2000/all. The stdlib bootstrap
+selects the platform before importing scientific packages. It installs a
+clone-owned environment under `.alphafold/`; a mismatched caller automatically
+downloads the release-pinned, SHA256-verified portable interpreter. No global
+activation, package-manager installation, shell configuration, Loop session,
+or historical environment is required. `--install-only` installs software
+without requesting model weights or inference. `--managed-python` also uses
+the pinned portable interpreter when the caller is already compatible.
 
-## Original AlphaFold documentation
+Supported targets are Apple Silicon macOS (CPython 3.12) and Linux/WSL x86_64
+with NVIDIA CUDA 12 (CPython 3.11). macOS needs an existing Apple SDK/C++
+compiler; CMake is supplied by the pinned environment. NVIDIA drivers and WSL
+GPU support are external prerequisites and are never installed automatically.
+The bootstrap targets Python 3.8+ syntax; actual caller tests cover 3.10, 3.11
+and 3.13. Python 3.8/3.9/3.14 runtime tests and actual NVIDIA hardware execution
+have not been performed. Native bridge smoke tests do not establish GFP
+prediction correctness or measured ANE utilization.
+
+Software, local Python, native builds, downloaded assets, caches and temporary
+files belong to `.alphafold/`. Installation becomes usable only after the hash
+lock, imports, pip check and native bridge smoke checks complete. A second
+invocation validates and reuses that installation. Failed installation state
+and logs are retained for diagnosis; retry resumes usable stages. Source or
+integrity changes may require uninstall/reinstall. Core ML may additionally
+write OS-managed caches; those locations are neither promised to be redirected
+nor deleted.
+
+Remove this clone's software and owned downloads with the original caller:
+
+```sh
+python3 uninstall.py --dry-run
+python3 uninstall.py
+```
+
+Source, Git metadata, external/supplied assets and benchmark results are
+preserved by default. `python3 uninstall.py --purge-results` also removes only
+results carrying this clone's ownership marker. Repeated uninstall is a no-op.
+Active installation/benchmark locks, corrupt manifests and escaping symlinks
+cause refusal. Never point an installer test at an existing user installation.
+See [BENCHMARK.md](BENCHMARK.md) for fixed inputs and comparison requirements.
+
+The launcher also accepts `python3 run.py install` and `python3 run.py uninstall`
+for compatibility. Installation works in an independently named source checkout;
+no particular repository owner, Git remote or account is required. Keep LICENSE,
+upstream notices and citation information when redistributing source. Local
+installations, assets, results, logs, credentials and internal validation records
+are excluded from source releases. Review paths and service receipts before
+sharing benchmark reports or dataset manifests.
 
 This package provides an implementation of the inference pipeline of AlphaFold
 v2. For simplicity, we refer to this model as AlphaFold throughout the rest of
@@ -49,7 +92,7 @@ If you have any questions, please contact the AlphaFold team at
 
 ![CASP14 predictions](imgs/casp14_predictions.gif)
 
-## Installation and running your first prediction
+## Upstream Docker installation and running your first prediction
 
 You will need a machine running Linux, AlphaFold does not support other
 operating systems. Full installation requires up to 3 TB of disk space to keep

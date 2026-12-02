@@ -1,4 +1,5 @@
 .loop/
+.alphafold/
 direct_run.json
 __pycache__/
 *.pyc
@@ -8,8 +9,6 @@ CLEANROOM.md
 alphafold/common/stereo_chemical_props.txt
 /assets/
 /benchmark_results/
-
-/.alphafold/
 
 # Local credentials and generated assets (never part of a source release).
 .env

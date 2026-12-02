@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tarfile
 import time
 import urllib.parse
@@ -97,6 +98,11 @@ def find_builds(reuse):
 
 
 def select_dependency(assets, builds, explicit=None):
+    managed = ROOT/'.alphafold/bridge'
+    if managed.exists() and explicit is None:
+        from scripts.local_bridge_activation import verify_install
+        verify_install(managed,'stock'); verify_install(managed,'native')
+        return managed
     candidates = []
     if explicit or os.environ.get('ALPHAFOLD_BRIDGE_BUILD_ROOT'):
         candidates.append(Path(explicit or os.environ['ALPHAFOLD_BRIDGE_BUILD_ROOT']).expanduser())
@@ -115,7 +121,7 @@ def select_dependency(assets, builds, explicit=None):
     raise FileNotFoundError('Verified macOS installation not found; use --dependency-build once (see BENCHMARK.md).')
 
 
-def stage_weights(assets, builds, download_dir=None):
+def stage_weights(assets, builds):
     path = assets/'params/params_model_3_ptm.npz'
     if path.is_file():
         if digest(path) != WEIGHTS_SHA256: raise ValueError('Model weights SHA256 mismatch')
@@ -124,16 +130,25 @@ def stage_weights(assets, builds, download_dir=None):
         for candidate in (build/'gfp_inputs/params/params_model_3_ptm.npz', build/'params/params_model_3_ptm.npz'):
             if candidate.is_file() and digest(candidate) == WEIGHTS_SHA256:
                 path.parent.mkdir(parents=True, exist_ok=True); path.symlink_to(candidate.resolve()); return path
-    if download_dir is None: raise FileNotFoundError(f'Place the official hash-verified model weights at {path}; network acquisition disabled.')
-    from scripts.managed_install import download, PARAMS_URL, PARAMS_SHA
-    archive = download(PARAMS_URL, Path(download_dir)/'alphafold_params_2022-12-06.tar', PARAMS_SHA)
-    path.parent.mkdir(parents=True,exist_ok=True); partial=path.with_suffix('.npz.partial')
+    # Official archive identity and model-member identity are distinct pins.
+    from scripts.managed_install import download
+    downloads = assets/'downloads'; downloads.mkdir(exist_ok=True)
+    archive = downloads/'alphafold_params_2022-12-06.tar'
+    pin = dict(url='https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar',
+               sha256='36d4b0220f3c735f3296d301152b738c9776d16981d054845a68a1370b26cfe3')
+    download(archive,pin)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    pending = path.with_suffix('.partial')
     with tarfile.open(archive) as tar:
-        members=[m for m in tar if Path(m.name).name==path.name and m.isfile()]
-        if len(members)!=1: raise ValueError('Expected exactly one official model_3_ptm parameter file')
-        with tar.extractfile(members[0]) as src, partial.open('wb') as dst: shutil.copyfileobj(src,dst,8*1024**2)
-    if digest(partial)!=WEIGHTS_SHA256: raise ValueError('Official extracted weights SHA256 mismatch')
-    partial.replace(path); archive.unlink(); return path
+        matches = [m for m in tar.getmembers() if Path(m.name).name == path.name]
+        if len(matches) != 1 or not matches[0].isfile() or not 0 < matches[0].size <= 1024**3:
+            raise ValueError('Unexpected model parameter archive member')
+        with tar.extractfile(matches[0]) as src,pending.open('wb') as dst:
+            shutil.copyfileobj(src,dst)
+    if digest(pending) != WEIGHTS_SHA256: raise ValueError('Extracted model weights SHA256 mismatch')
+    pending.replace(path)
+    save(downloads/'weights.json',dict(source=pin['url'],archive_sha256=pin['sha256'],model_sha256=WEIGHTS_SHA256))
+    return path
 
 
 def public_msa(directory, seq):
@@ -169,10 +184,11 @@ def prepare_target(assets, key, builds, fetch=False):
                 if seq is None and p.is_file():
                     try: seq = check_sequence(sequence(p.read_text()), key)
                     except ValueError: continue
-        if seq is None and url and fetch: seq = check_sequence(sequence(request(url).decode()), key)
+        if seq is None and url: seq = check_sequence(sequence(request(url).decode()), key)
         if seq is None: raise FileNotFoundError(f'{name}: missing fixed FASTA; place it in {fasta}')
         fasta.write_text(f'>{name}\n{check_sequence(seq,key)}\n')
-    expected = (old or {}).get('msa_sha256'); provenance = (old or {}).get('provenance', {'source': 'local supplied A3M'})
+    expected = (old or {}).get('msa_sha256') or pinned; provenance = (old or {}).get('provenance', {'source': 'local supplied A3M'})
+    profile = (old or {}).get('dataset_profile', 'historical-exact' if pinned else 'local-frozen')
     if not msa.is_file():
         if old: raise FileNotFoundError(f'{name}: frozen MSA missing; restore original bytes')
         for b in builds:
@@ -182,25 +198,17 @@ def prepare_target(assets, key, builds, fetch=False):
                 if d.is_dir(): candidates.extend(d.rglob('*.a3m'))
             for p in candidates:
                 if not p.is_file(): continue
-                try: check_msa(p, seq, pinned or expected)
+                try: check_msa(p, seq, expected)
                 except (ValueError, OSError, UnicodeError): continue
                 shutil.copyfile(p, msa); provenance = {'source': 'reused local alignment', 'original_path': str(p)}; break
             if msa.is_file(): break
         if not msa.is_file():
-            if not fetch: raise FileNotFoundError(f'{name}: missing homolog MSA; supply frozen assets or enable network acquisition')
+            if not fetch: raise FileNotFoundError(f'{name}: missing homolog MSA; use --fetch-msas once')
+            print(name+': acquiring a fresh public dataset; historical comparisons require identical hashes',flush=True)
             provenance = public_msa(directory, seq)
-            if pinned: print(f'{name}: new authentic MSA; historical benchmark identity is not assumed',flush=True)
+            expected = None; profile = 'public-colabfold-env-'+time.strftime('%Y%m%d')
     h, rows = check_msa(msa, seq, expected)
-    manifest = {'target': name, 'length': n, 'sequence_sha256': hashlib.sha256(seq.encode()).hexdigest(), 'fasta_sha256': digest(fasta), 'msa_sha256': h, 'msa_rows': rows, 'sequence_source': url or 'archived GFP sequence', 'provenance': provenance, 'archived_msa_match': (h==pinned if pinned else None)}
+    manifest = {'target': name, 'length': n, 'sequence_sha256': hashlib.sha256(seq.encode()).hexdigest(), 'fasta_sha256': digest(fasta), 'msa_sha256': h, 'msa_rows': rows, 'sequence_source': url or 'archived GFP sequence', 'provenance': provenance, 'dataset_profile':profile, 'historical_msa_sha256':pinned, 'historical_msa_match':bool(pinned and h == pinned)}
     if old and any(old.get(k) != manifest[k] for k in ('target','length','sequence_sha256','fasta_sha256','msa_sha256','msa_rows')): raise ValueError('Frozen benchmark manifest differs')
     if not old: save(receipt, manifest)
     return dict(manifest, fasta=str(fasta), msa=str(msa))
-
-# 2026-12-01 changes: find_builds also reads the old assets bundle; stage_weights
-# downloads and verifies the official archive only when missing; prepare_target
-# supports offline use and freezes newly acquired real MSAs, separately recording
-# whether their hashes match historical controls. Existing manifests remain immutable.
-
-# 2026-12-01 portability change: find_builds no longer searches parent
-# workspaces or mounted volumes implicitly. Explicit reuse roots, local
-# assets and the checkout-local legacy configuration remain supported.
