@@ -83,7 +83,10 @@ def test_cache_identity_separates_weights_precision_dtype_bridge_and_lowering():
   keys.add(identity_digest(identity()))
   rt.compute_precision='fp32';keys.add(identity_digest(identity()))
   rt.main_stack_backings=False;keys.add(identity_digest(identity()))
-  assert len(keys)==7
+  rt.main_stack_tri_attn_tile=5;keys.add(identity_digest(identity()))
+  rt.main_stack_opm_tile=4;keys.add(identity_digest(identity()))
+  rt.main_stack_row_attn_tile=3;keys.add(identity_digest(identity()))
+  assert len(keys)==10
 
 
 def test_source_allocation_admission_no_residue_cutoff():

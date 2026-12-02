@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
@@ -45,17 +46,90 @@ def runtime_snapshot(runner):
     rt = runner._coreml_runtime
     if rt is None: return {}
     stack = rt.surgical_main_stack
-    return {'fallback_counts': dict(rt.fallback_counts), 'call_counts': dict(rt.call_counts), 'compile_stats': rt.compile_stats, 'compute_plans': rt.compute_plans, 'main': stack.report() if stack else None}
+    return {
+        'fallback_counts': dict(rt.fallback_counts),
+        'call_counts': dict(rt.call_counts),
+        'compaction_counts': dict(getattr(rt, 'compaction_counts', {})),
+        'stage_timings': dict(getattr(rt, 'stage_timings', {})),
+        'compile_stats': rt.compile_stats,
+        'compute_plans': rt.compute_plans,
+        'main': stack.report() if stack else None,
+    }
+
+
+def host_telemetry(scratch_path):
+    info = {
+        'timestamp_unix_s': time.time(),
+        'tmp_paths': {k: os.environ.get(k) for k in ('TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME')},
+        'scratch_path': str(scratch_path),
+        'disk_free_bytes': {},
+        'apple_managed_writes_note': 'Apple/CoreML/Metal/MPSGraph internal caches cannot all be redirected via TMPDIR.',
+    }
+    for label, p in [('root', Path('/')), ('scratch', Path(scratch_path))]:
+        try:
+            info['disk_free_bytes'][label] = int(shutil.disk_usage(p).free)
+        except OSError as exc:
+            info['disk_free_bytes'][label] = f'UNAVAILABLE: {exc!r}'
+    if sys.platform == 'darwin':
+        info['vm_swapusage'] = command(['sysctl', '-n', 'vm.swapusage']) or 'UNAVAILABLE'
+        thermal = command(['sysctl', '-n', 'machdep.xcpm.cpu_thermal_level'])
+        info['thermal_level'] = thermal if thermal and 'unknown oid' not in thermal.lower() else 'UNAVAILABLE'
+        info['vm_stat'] = command(['vm_stat']) or 'UNAVAILABLE'
+        ps_out = command(['ps', '-axo', 'pid,ppid,%cpu,%mem,rss,etime,comm'])
+        concurrent = []
+        if ps_out:
+            me = str(os.getpid()); parent = str(os.getppid())
+            for line in ps_out.splitlines()[1:]:
+                parts = line.split(None, 6)
+                if len(parts) < 7 or parts[0] in (me, parent): continue
+                low = parts[6].lower()
+                if any(k in low for k in ('python', 'alphafold', 'coreml', 'mlcompiler')):
+                    concurrent.append(line.strip())
+        info['concurrent_workloads'] = concurrent
+    return info
+
+
+def _delta_timings(before, after):
+    keys = sorted(set(before) | set(after))
+    return {k: round(float(after.get(k, 0.0)) - float(before.get(k, 0.0)), 6)
+            for k in keys if isinstance(after.get(k, 0.0), (int, float)) and isinstance(before.get(k, 0.0), (int, float))}
+
+
+def _aggregate_native_stages(timings_slice):
+    wall = sum(float(t.get('native_wall_s', 0.0)) for t in timings_slice)
+    row_col = msa = opm_pair = 0.0
+    for t in timings_slice:
+        stages = t.get('stage_s') or []
+        row_col += sum(float(x) for x in stages[0::3])
+        msa += sum(float(x) for x in stages[1::3])
+        opm_pair += sum(float(x) for x in stages[2::3])
+    return {
+        'native_wall_s': round(wall, 6),
+        'row_col_s': round(row_col, 6),
+        'msa_s': round(msa, 6),
+        'opm_pair_s': round(opm_pair, 6),
+        'calls': len(timings_slice),
+    }
 
 
 def worker(job_path):
-    job = json.loads(Path(job_path).read_text()); out = Path(job['out']); result_path = out/'worker.json'
-    report = {'status': 'RUNNING', 'backend_requested': job['backend'], 'model': MODEL, 'seed': 42, 'recycles': 3, 'passes': 4, 'subbatch': job['subbatch'], 'templates': False, 'relaxation': False, 'configured_main_msa': 512, 'configured_extra_msa': 5120, 'energy_j': None, 'actual_ane_utilization': 'UNMEASURED', 'native_internal_fallback': 'UNMEASURED', 'warm_samples_s': [], 'hardware': {'platform': platform.platform(), 'machine': platform.machine(), 'cpu': command(['sysctl','-n','machdep.cpu.brand_string']) if sys.platform == 'darwin' else platform.processor()}, 'input': job['input'], 'weights_sha256': WEIGHTS_SHA256}
+    job = json.loads(Path(job_path).read_text()); out = Path(job['out']); result_path = out/'worker.json'; progress_path = out/'stage_progress.jsonl'
+    report = {'status': 'RUNNING', 'backend_requested': job['backend'], 'model': MODEL, 'seed': 42, 'recycles': 3, 'passes': 4, 'subbatch': job['subbatch'], 'templates': False, 'relaxation': False, 'configured_main_msa': 512, 'configured_extra_msa': 5120, 'energy_j': None, 'actual_ane_utilization': 'UNMEASURED', 'native_internal_fallback': 'UNMEASURED', 'warm_samples_s': [], 'hardware': {'platform': platform.platform(), 'machine': platform.machine(), 'cpu': command(['sysctl','-n','machdep.cpu.brand_string']) if sys.platform == 'darwin' else platform.processor()}, 'input': job['input'], 'weights_sha256': WEIGHTS_SHA256, 'telemetry_start': host_telemetry(job['scratch'])}
     runner = None; monitor = None; stop = threading.Event(); vram = []; stage = 'initialization'; code = 1
     start = time.perf_counter()
+    def record_progress(event, **fields):
+        entry = {'t_s': round(time.perf_counter() - start, 4), 'stage': stage, 'event': event, 'rss_bytes': rss_bytes(), **fields}
+        with progress_path.open('a', encoding='utf-8') as pf:
+            pf.write(json.dumps(entry, sort_keys=True, default=str) + '\n')
+            pf.flush()
+            os.fsync(pf.fileno())
     try:
+        record_progress('worker_start', backend=job['backend'], target=job['input']['target'], length=job['input']['length'])
         if sys.platform == 'darwin':
-            if Path(sys.prefix).resolve() != (ROOT/'.alphafold/env').resolve(): raise RuntimeError('Use this clone managed Python environment')
+            allowed_prefixes = {(ROOT/'.alphafold/env').resolve()}
+            if job.get('dependency_build'):
+                allowed_prefixes.add((Path(job['dependency_build']).resolve().parent/'env').resolve())
+            if Path(sys.prefix).resolve() not in allowed_prefixes: raise RuntimeError('Use this clone managed Python environment')
             from scripts.local_bridge_activation import verify_install
             package = verify_install(Path(job['dependency_build']), 'stock')
             if job['backend'] == 'npu':
@@ -105,15 +179,20 @@ def worker(job_path):
         stage = 'model_loading'; t = time.perf_counter()
         params = data.get_model_haiku_params(MODEL, job['assets']); runner = model.RunModel(cfg, params, subbatch_size=job['subbatch'], use_coreml=use_coreml, coreml_precision='fp16', coreml_compute_units='CPU_AND_GPU', coreml_work_dir=str(Path(job['scratch'])/'coreml_cache'), coreml_compact_main_msa=use_ane, coreml_experimental_ane_main_stack=use_ane, coreml_experimental_native_main=use_ane); del params
         if use_coreml and runner._coreml_runtime is None: raise RuntimeError('Core ML unavailable; requested backend cannot run')
+        if runner._coreml_runtime is not None:
+            runner._coreml_runtime.progress_hook = record_progress
         report['model_loading_s'] = time.perf_counter()-t
         stage = 'process_features'; t = time.perf_counter(); features = runner.process_features(raw, random_seed=42); del raw
         report['process_features_s'] = time.perf_counter()-t; report['processed_features_sha256'] = feature_digest(features, np)
         report['masks'] = {key: {'shape': list(a.shape), 'active_rows': [int(np.any(m != 0, axis=-1).sum()) for m in a.reshape((-1, *a.shape[-2:]))]} for key in ('msa_mask','extra_msa_mask') for a in [np.asarray(features[key])]}
         report['main_msa_depth'] = report['masks']['msa_mask']['shape'][-2]; report['extra_msa_depth'] = report['masks']['extra_msa_mask']['shape'][-2]
+        record_progress('features_ready', main_msa_depth=report['main_msa_depth'], extra_msa_depth=report['extra_msa_depth'], active_main=report['masks']['msa_mask']['active_rows'], active_extra=report['masks']['extra_msa_mask']['active_rows'], processed_features_sha256=report['processed_features_sha256'])
         save(result_path, report)
-        stage = 'prediction'; prediction_records = []; previous_calls = 0
+        stage = 'prediction'; prediction_records = []; previous_calls = 0; prev_timings = {}; prev_native_len = 0
         for i in range(job['warm_runs']+1):
+            phase = 'cold' if i == 0 else 'warm'
             print(f"{job['input']['target']}: {'cold (compile included)' if i == 0 else 'warm '+str(i)}", flush=True)
+            record_progress('predict_start', pass_index=i, phase=phase, telemetry=host_telemetry(job['scratch']))
             t = time.perf_counter(); pred = runner.predict(features, random_seed=42); elapsed = time.perf_counter()-t
             # RunModel.predict synchronizes all JAX output leaves before returning.
             if i == 0: report['cold_prediction_and_compile_s'] = elapsed
@@ -121,12 +200,33 @@ def worker(job_path):
             plddt = np.asarray(pred['plddt']); ptm = float(pred['ptm']); xyz = np.asarray(pred['structure_module']['final_atom_positions'])
             if not (np.isfinite(plddt).all() and np.isfinite(ptm) and np.isfinite(xyz).all() and len(plddt) == job['input']['length']): raise FloatingPointError('Nonfinite or incomplete prediction')
             snap = runtime_snapshot(runner); main = snap.get('main') or {}; calls = int(main.get('calls', 0))
+            cur_timings = snap.get('stage_timings') or {}
+            dt = _delta_timings(prev_timings, cur_timings); prev_timings = dict(cur_timings)
+            native_all = main.get('native_timings') or []
+            native_slice = native_all[prev_native_len:]; prev_native_len = len(native_all)
+            native_agg = _aggregate_native_stages(native_slice)
+            main_s = native_agg['native_wall_s'] if use_ane and native_agg['calls'] > 0 else round(dt.get('main_gpu_msa_opm_s', 0.0) + dt.get('main_gpu_pair_s', 0.0) + dt.get('main_gpu_copy_s', 0.0), 6)
+            extra_s = round(dt.get('extra_block_total_s', 0.0), 6)
+            prep_s = float(getattr(runner, 'last_coreml_prepare_s', 0.0) or 0.0) if i == 0 else 0.0
+            remaining_jax_s = round(elapsed - main_s - extra_s - prep_s, 6)
             events = [e for e in main.get('cache_events', []) if 'shape' in e]; k = sorted({int(e['shape'][0]) for e in events}) if use_ane else [report['main_msa_depth']]
-            prediction_records.append({'phase': 'cold' if i == 0 else 'warm', 'seconds': elapsed, 'native_calls': calls-previous_calls, 'coreml_prepare_s': getattr(runner,'last_coreml_prepare_s',None), 'mean_plddt': float(plddt.mean()), 'ptm': ptm, 'effective_main_msa_depths': k}); previous_calls = calls
+            prediction_records.append({
+                'phase': phase, 'seconds': elapsed, 'native_calls': calls-previous_calls,
+                'coreml_prepare_s': getattr(runner,'last_coreml_prepare_s',None),
+                'main_s': main_s, 'extra_s': extra_s, 'remaining_jax_s': remaining_jax_s,
+                'native_stages': native_agg if native_agg['calls'] else None,
+                'stage_timings_delta': dt,
+                'mean_plddt': float(plddt.mean()), 'ptm': ptm, 'effective_main_msa_depths': k,
+            }); previous_calls = calls
             report['predictions'] = prediction_records; report['runtime'] = snap; report['mean_plddt'] = float(plddt.mean()); report['ptm'] = ptm; report['effective_main_msa_depths'] = k
             if i == 0:
                 prot = protein.from_prediction(features, pred, b_factors=np.repeat(plddt[:, None], residue_constants.atom_type_num, axis=-1))
                 (out/'unrelaxed.pdb').write_text(protein.to_pdb(prot)); del prot
+                metrics = {'plddt': np.asarray(plddt, dtype=np.float32), 'ptm': np.asarray(ptm, dtype=np.float32), 'ca_positions': np.asarray(xyz[:, residue_constants.atom_order['CA'], :], dtype=np.float32)}
+                if 'predicted_aligned_error' in pred:
+                    metrics['pae'] = np.asarray(pred['predicted_aligned_error'], dtype=np.float32)
+                np.savez_compressed(out/'pred_metrics.npz', **metrics); del metrics
+            record_progress('predict_done', pass_index=i, phase=phase, seconds=round(elapsed, 4), main_s=main_s, extra_s=extra_s, remaining_jax_s=remaining_jax_s, telemetry=host_telemetry(job['scratch']))
             del pred, xyz, plddt; gc.collect()
             save(result_path, report)
         report['warm_prediction_s'] = statistics.median(report['warm_samples_s'])
@@ -143,6 +243,9 @@ def worker(job_path):
         report['status'] = 'ROUTE_MISMATCH' if fallback else 'PASS'; code = 1 if fallback else 0
     except Exception as exc:
         traceback.print_exc(); report.update(status='FAIL', error=repr(exc), failed_stage=stage)
+        if runner is not None:
+            try: report['runtime'] = runtime_snapshot(runner)
+            except Exception: pass
         # Only explicit resource/numerical failure is classified; OS signals remain untouched in supervisor.
         if isinstance(exc, FloatingPointError): code = 65; report['status'] = 'NUMERICAL_RANGE_ERROR'
         elif isinstance(exc, MemoryError) or any(s in str(exc).lower() for s in ('out of memory','failed to allocate','cannot allocate memory','insufficient memory','std::bad_alloc','resource_exhausted')):
@@ -200,6 +303,8 @@ def main():
     p.add_argument('--reuse-root', action='append', default=[])
     p.add_argument('--dependency-build', type=Path)
     p.add_argument('--python', type=Path)
+    p.add_argument('--out-dir', type=Path)
+    p.add_argument('--scratch-root', type=Path)
     legacy_msa = p.add_mutually_exclusive_group()
     for option in ('--fetch-msas', '--no-fetch-msas'):
         legacy_msa.add_argument(option, action='store_true', help=argparse.SUPPRESS)
@@ -225,7 +330,9 @@ def main():
         print('--fetch-msas is superseded by the bundled datasets. No MSA request is made.', flush=True)
     keys=list(TARGETS) if target=='all' else [target]; records=[]
     print(f'Benchmark plan: backend={device}, targets={",".join(keys)}, bundled_msas=True, warm_runs={a.warm_runs}, prepare_only={a.prepare}',flush=True)
-    out=ROOT/'benchmark_results'/f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}-{device}'; out.mkdir(parents=True)
+    out = (a.out_dir.expanduser().resolve() if a.out_dir else ROOT/'benchmark_results'/f'{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()}-{device}')
+    out.mkdir(parents=True, exist_ok=True)
+    scratch_base = (a.scratch_root.expanduser().resolve() if a.scratch_root else ROOT/'.alphafold/cache/runs'/out.name)
     save(out/'.alphafold-result.json', {'kind':'alphafold-results','project':str(ROOT.resolve())})
     setup_error=None; dependency=None; python=None
     try:
@@ -240,7 +347,7 @@ def main():
             if setup_error: raise setup_error
             info=prepare_target(assets, key)
             if a.prepare: report=dict(target=name,length=n,status='PREPARED',exit_code=0,input=info)
-            else: report=run_one({'input':info,'backend':device,'assets':str(assets),'out':str(out/name),'scratch':str(ROOT/'.alphafold/cache/runs'/out.name/name),'warm_runs':a.warm_runs,'subbatch':a.subbatch,'cuda_device':a.cuda_device,'dependency_build':str(dependency) if dependency else None},python)
+            else: report=run_one({'input':info,'backend':device,'assets':str(assets),'out':str(out/name),'scratch':str(scratch_base/name),'warm_runs':a.warm_runs,'subbatch':a.subbatch,'cuda_device':a.cuda_device,'dependency_build':str(dependency) if dependency else None},python)
         except Exception as exc: traceback.print_exc(); report=dict(target=name,length=n,status='SETUP_OR_LAUNCH_ERROR',exit_code=2,error=repr(exc))
         report.update(source_commit=commit,source_dirty=dirty,backend_requested=device); records.append(report); write_results(out,records)
         print(name,report['status'],'warm_s=',report.get('warm_prediction_s'),'exit=',report['exit_code'],flush=True)
