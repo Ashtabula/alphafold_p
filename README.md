@@ -2,6 +2,20 @@
 
 # AlphaFold
 
+## Apple Silicon and CUDA benchmark launcher
+
+This community-modified AlphaFold 2 implementation includes a checkout-local installer and a benchmark entry point for Apple Silicon (Core ML GPU or ANE+GPU hybrid) and Linux/WSL2 NVIDIA CUDA. The original AlphaFold license, citations and upstream documentation below are retained.
+
+Clone this repository into any directory and run:
+
+```bash
+python3 run.py
+```
+
+The launcher accepts Python 3.8+ for bootstrap and creates its own compatible runtime. Use `python3 run.py install` to prepare without inference, `python3 run.py --device npu --target all` for the Apple hybrid route, or `python3 run.py --device gpu --target all` for GPU. Use `python3 run.py uninstall` to remove the checkout-owned installation while retaining benchmark results. No particular Git account or repository name is required. External asset reuse is explicit via `--reuse-root`; no parent-directory or mounted-volume discovery is performed. See [BENCHMARK.md](BENCHMARK.md) for hardware prerequisites, detailed installation, timing methodology and distribution guidance. The managed installer still requires fresh hardware validation; the historical results are not a guarantee of every accelerator or protein size.
+
+## Original AlphaFold documentation
+
 This package provides an implementation of the inference pipeline of AlphaFold
 v2. For simplicity, we refer to this model as AlphaFold throughout the rest of
 this document.

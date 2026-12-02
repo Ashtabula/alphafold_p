@@ -1,4 +1,6 @@
-# AlphaFold 2 Native Apple Silicon macOS Port (16 GB Mac mini Target)
+# AlphaFold 2 Native Apple Silicon macOS Port
+
+These are historical observations on the original validation host, not a hardware limit or fresh-install qualification. For the current portable launcher and managed environment, see [BENCHMARK.md](../BENCHMARK.md).
 
 ## 1. Port Summary (Preserving Original Architecture & Pretrained Weights)
 
@@ -17,7 +19,7 @@ This port enables native execution of DeepMind AlphaFold 2 on Apple Silicon macO
 ## 2. Reproducible Native Environment & `jax-metal` Compatibility Status
 
 ```bash
-/opt/homebrew/opt/python@3.12/bin/python3.12 scripts/setup_macos_env.py
+python3 run.py install
 ```
 
 Key verified package versions on macOS arm64 (Python 3.12.16):
@@ -87,7 +89,7 @@ Each configuration ran in a **fresh isolated subprocess** (`model_3`, `evoformer
   - Isolated peak RSS: **`3,592.39 MB` (~3.51 GiB)** — well within 16 GB unified memory.
   - Parity vs baseline: `plddt max_abs_diff=0.0`, `final_atom_positions max_abs_diff=5.04e-3`, `rel_l2_err=3.09e-4`, `cosine_sim=0.99999995`.
   - **Empirical trade-off note**: Loading 145 distinct per-layer ANE models simultaneously triggers macOS ANE E5 bundle cache thrashing (`ANE model load has failed for on-device compiled macho. Must re-compile the E5 bundle`) plus 288 host-side `jax.pure_callback` tensor copies per pass. Therefore, `--subbatch_size=16 --sequential_model_loading=true` on JAX CPU is the fastest end-to-end default (`89.98 s` / `2.81 GiB`), while `--use_coreml=true` remains available as a verified hybrid option.
-  - **Temporary storage note**: Even with `LOOP_BUILD_ROOT` and `TMPDIR` on `/Volumes/WD`, `coremltools` internally writes compiled `.mlmodelc` directories under `/var/folders/.../T/tmp*.mlmodelc` on `/` (root `/` free space dipped by ~1.73 GiB during the 145-model hybrid run and recovered to `14.09 GiB` upon process exit).
+  - **Temporary storage note**: Even with build output and `TMPDIR` on an external workspace volume, `coremltools` internally writes compiled `.mlmodelc` directories under `/var/folders/.../T/tmp*.mlmodelc` on `/` (root `/` free space dipped by ~1.73 GiB during the 145-model hybrid run and recovered to `14.09 GiB` upon process exit).
 
 ## 4. MSA & Pretrained Parameter Prerequisites (Feasible 16 GB Mac mini Inference Path)
 

@@ -10,6 +10,20 @@ from scripts import benchmark_assets as assets
 
 
 class FrontendTests(unittest.TestCase):
+    def test_reuse_roots_are_checkout_local_or_explicit(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent = Path(d); root = parent/'fresh-clone'; local = root/'assets'; external = parent/'external-assets'; hidden = parent/'unrelated-assets'
+            for path in (local, external, hidden): path.mkdir(parents=True)
+            legacy = external/'previous-run/.loop/runtime/runner/example/build'; legacy.mkdir(parents=True)
+            with patch.object(assets,'ROOT',root), patch.dict(assets.os.environ,{},clear=True):
+                self.assertEqual(assets.find_builds([]),[local.resolve()])
+                self.assertEqual(set(assets.find_builds([external])),{local.resolve(),external.resolve(),legacy.resolve()})
+                with patch.dict(assets.os.environ,{'ALPHAFOLD_REUSE_ROOT':str(external)}):
+                    self.assertEqual(set(assets.find_builds([])),{local.resolve(),external.resolve(),legacy.resolve()})
+                (root/'direct_run.json').write_text(json.dumps({'build':str(legacy)}))
+                self.assertEqual(set(assets.find_builds([])),{local.resolve(),legacy.resolve()})
+                self.assertNotIn(hidden.resolve(),assets.find_builds([]))
+
     def test_fixed_targets(self):
         self.assertEqual([x[1] for x in assets.TARGETS.values()], [238,505,949,1531,2180])
         self.assertEqual(assets.check_sequence(assets.GFP,'gfp'),assets.GFP)

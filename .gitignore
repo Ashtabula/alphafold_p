@@ -10,3 +10,19 @@ alphafold/common/stereo_chemical_props.txt
 /benchmark_results/
 
 /.alphafold/
+
+# Local credentials and generated assets (never part of a source release).
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.npz
+*.a3m
+*.safetensors
+*.mlmodelc/
+*.mlpackage/
+.venv/

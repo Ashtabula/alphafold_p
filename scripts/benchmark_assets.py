@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sys
 import tarfile
 import time
 import urllib.parse
@@ -81,12 +80,9 @@ def request(url, data=None):
 
 
 def find_builds(reuse):
-    """Only search explicit roots and the known sibling historical workspace layout."""
+    """Reuse checkout-local assets and explicitly selected roots only."""
     roots = [ROOT/'assets', *[Path(p).expanduser() for p in reuse]]
     if os.environ.get('ALPHAFOLD_REUSE_ROOT'): roots.append(Path(os.environ['ALPHAFOLD_REUSE_ROOT']).expanduser())
-    if sys.platform == 'darwin':
-        roots.extend(p / 'loop/LOOP_WORKSPACE_ROOT/alphafold_p' for p in ROOT.parents)
-        roots.extend(Path('/Volumes').glob('*/Codes/loop/LOOP_WORKSPACE_ROOT/alphafold_p'))
     builds = []
     if (ROOT/'direct_run.json').is_file():
         cfg = json.loads((ROOT/'direct_run.json').read_text())
@@ -204,3 +200,7 @@ def prepare_target(assets, key, builds, fetch=False):
 # downloads and verifies the official archive only when missing; prepare_target
 # supports offline use and freezes newly acquired real MSAs, separately recording
 # whether their hashes match historical controls. Existing manifests remain immutable.
+
+# 2026-12-01 portability change: find_builds no longer searches parent
+# workspaces or mounted volumes implicitly. Explicit reuse roots, local
+# assets and the checkout-local legacy configuration remain supported.

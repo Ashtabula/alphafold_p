@@ -1,6 +1,6 @@
 # Portable AlphaFold2 benchmark
 
-Clone the private repository, enter it, and run `python3 run.py`. The interactive menu selects GPU/NPU and a target. Noninteractive examples:
+Clone this repository into any directory, enter it, and run `python3 run.py`. The interactive menu selects GPU/NPU and a target. Noninteractive examples:
 
 ```sh
 python3 run.py --device npu --target gfp
@@ -55,8 +55,10 @@ is not installed/uninstalled by this project. No CUDA or ANE success is asserted
 merely from an import test.
 
 Default assets live in `.alphafold/assets/` (or the user-specified `--asset-dir`
-or `ALPHAFOLD_ASSET_ROOT`). Historical verified model weights and MSAs are reused
-when available. If weights are missing, download the pinned official parameter
+or `ALPHAFOLD_ASSET_ROOT`). Verified model weights and MSAs are reused from the
+checkout or an explicit `--reuse-root /path/to/assets` (also supported via
+`ALPHAFOLD_REUSE_ROOT`). The launcher does not search parent workspaces or mounted
+volumes automatically. If weights are missing, download the pinned official parameter
 archive, verify SHA256, extract only `params_model_3_ptm.npz`, check its hash, and
 remove the verified download archive. Missing authentic sequence/MSA data are
 acquired on first use and frozen in a manifest. For GFP/T1079, prefer archived
@@ -97,3 +99,14 @@ Actual recoverable resource errors return 75; numerical errors return 65; OS sig
 ## Scope
 
 This is an additive benchmark frontend. The previously accepted production inference core is unchanged. The installer automates host-specific dependency installation and A3M acquisition. Actual first-install native builds and CUDA/ANE inference require verification on their respective hosts; offline launcher/uninstall unit tests are not hardware acceptance.
+
+## Distribution and privacy
+
+The managed launcher does not require a particular repository owner, name, or
+Git remote. A source-only snapshot can be installed in an independently named
+checkout. Keep LICENSE, upstream notices, and citation information. Never
+publish local installation directories, model assets, logs, result directories,
+legacy local configuration, or prior internal Git history. Before sharing a
+benchmark report or asset manifest, review machine-local paths and service
+receipts. Fresh installation and accelerator inference remain host-specific
+acceptance steps; a successful source audit is not a hardware benchmark.
