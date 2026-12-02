@@ -28,7 +28,7 @@ sequence, no database download). Measures:
    - Optimized Mac Core ML/ANE-GPU hybrid (subbatch_size=16, use_coreml=True)
    measuring isolated peak RSS (16 GB unified memory check), compile & inference
    latency, end-to-end numerical parity, MLComputePlan placement, actual temp
-   Core ML artifact paths, and before/after free space on / and /Volumes/WD.
+   Core ML artifact paths, and before/after free space on / and the workspace.
 """
 
 from __future__ import annotations
@@ -56,7 +56,9 @@ if str(REPO_ROOT) not in sys.path:
 
 def disk_free_snapshot() -> Dict[str, Any]:
   snap: Dict[str, Any] = {}
-  for label, path in (("root", "/"), ("volumes_wd", "/Volumes/WD")):
+  workspace = pathlib.Path(os.environ.get("LOOP_BUILD_ROOT", str(REPO_ROOT)))
+  if not workspace.exists(): workspace = REPO_ROOT
+  for label, path in (("root", "/"), ("workspace", str(workspace.resolve()))):
     if os.path.exists(path):
       usage = shutil.disk_usage(path)
       snap[label] = {
@@ -728,3 +730,6 @@ def main() -> int:
 
 if __name__ == "__main__":
   raise SystemExit(main())
+
+# 2026-12-01 change: disk snapshots use the actual checkout/build volume,
+# not a fixed external volume name. No prediction computation was changed.

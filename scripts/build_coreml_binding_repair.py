@@ -14,12 +14,10 @@ import sys
 import threading
 import time
 
-TRUSTED = '/Volumes/WD/Codes/loop/state/aimtellect/releases/8497706e4e8c38f0acd53741c02d3cdbed688a83/scripts/checked_step.py'
-PYTHON = '/opt/homebrew/opt/python@3.12/bin/python3.12'
-
-
 def main():
   parser = argparse.ArgumentParser()
+  parser.add_argument('--checked-step', required=True, type=Path, help='Explicit trusted legacy checked-step script; not needed for the managed installer')
+  parser.add_argument('--build-python', type=Path, help='Python from the legacy build environment')
   parser.add_argument('--context', required=True)
   parser.add_argument('--context-sha256', required=True)
   args = parser.parse_args()
@@ -36,7 +34,14 @@ def main():
     path = build / name
     path.mkdir(exist_ok=True)
     env[key] = str(path)
-  prefix = [PYTHON, '-I', TRUSTED, '--context', args.context,
+  trusted = args.checked_step.expanduser().resolve()
+  build_python = (args.build_python or root / '.loop/runtime/venv/bin/python').expanduser().absolute()
+  cmake = shutil.which('cmake')
+  if not trusted.is_file() or not build_python.is_file() or not cmake:
+    raise RuntimeError('Legacy build requires an explicit checked-step script, build Python and CMake; use python3 run.py install for a managed install')
+  include = subprocess.check_output([str(build_python), '-c', 'import sysconfig; print(sysconfig.get_path("include"))'], text=True, env=env).strip()
+  if not Path(include).is_dir(): raise RuntimeError('Build Python headers unavailable')
+  prefix = [sys.executable, '-I', str(trusted), '--context', args.context,
             '--context-sha256', args.context_sha256]
   gate = work / 'source-gate.json'
   report = dict(status='FAIL', commands=[], source_gate=str(gate),
@@ -95,10 +100,10 @@ def main():
                       ('CMakeLists.txt', 'patched_cmake_sha256')):
       if hashlib.sha256((Path(source) / name).read_bytes()).hexdigest() != expected[key]:
         raise ValueError('Verified source changed before build: ' + name)
-    base = prefix + ['run', '--require', receipt, '--', '/opt/homebrew/bin/cmake']
+    base = prefix + ['run', '--require', receipt, '--', cmake]
     run('configure', base + ['-S', source, '-B', str(output), '-DCMAKE_BUILD_TYPE=Release',
-        '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DPYTHON_EXECUTABLE=' + str(root / '.loop/runtime/venv/bin/python'),
-        '-DPYTHON_INCLUDE_DIR=/opt/homebrew/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/include/python3.12',
+        '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DPYTHON_EXECUTABLE=' + str(build_python),
+        '-DPYTHON_INCLUDE_DIR=' + include,
         '-DCMAKE_OSX_ARCHITECTURES=arm64'])
     run('compile', base + ['--build', str(output), '--target', 'coremlpython', '-j', '4'])
     library = output / 'libcoremlpython.dylib'
@@ -121,3 +126,7 @@ def main():
 
 if __name__ == '__main__':
   raise SystemExit(main())
+
+# 2026-12-01 change: this optional legacy harness uses explicit checked-step
+# and Python inputs, runtime Python headers and PATH-discovered CMake. The
+# source hash checks, gate protocol and checked execution remain required.

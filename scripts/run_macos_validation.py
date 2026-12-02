@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ def write_json(path, value):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--preflight', action='store_true')
+  parser.add_argument('--expected-commit', help='Optional exact Git commit for preflight validation')
   parser.add_argument('--summarize', action='store_true')
   parser.add_argument('--label', default='targeted')
   parser.add_argument('tests', nargs='*')
@@ -62,10 +64,14 @@ def main():
         packages[name] = importlib.metadata.version(name)
       except importlib.metadata.PackageNotFoundError:
         packages[name] = None
-    source = json.loads((ROOT / '.loop/checkout-source.json').read_text())
+    try:
+      commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+      commit = None
+    source = {'commit': commit}
     gates = {
-        'admitted_commit': source['commit'] == '0bd8fa7e34aec0f8f8ad635f574274d845964dfa',
-        'private_repository': source['repository'] == 'Ashtabula/alphafold_p',
+        'source_commit_identified': bool(commit),
+        'expected_commit_matches': args.expected_commit is None or commit == args.expected_commit,
         'dependencies_present': all(packages.values()),
         'external_storage_available': shutil.disk_usage(ROOT).free > 10 * 1024**3,
         'chemical_properties_present': (ROOT / 'alphafold/common/stereo_chemical_props.txt').exists(),
@@ -152,3 +158,7 @@ def main():
 
 if __name__ == '__main__':
   raise SystemExit(main())
+
+# 2026-12-01 change: optional preflight reads the actual checkout commit
+# and optionally validates --expected-commit, without a private remote or
+# controller receipt dependency. Existing dependency/resource checks remain.

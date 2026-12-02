@@ -1,0 +1,11 @@
+--- wheel/models/model.py
++++ fresh/models/model.py
+@@ -1063,7 +1063,7 @@
+     @staticmethod
+     def _update_float16_multiarray_input_to_float32(input_data: dict):
+         for k, v in input_data.items():
+-            if isinstance(v, _np.ndarray) and v.dtype == _np.float16:
++            if False:  # cleanroom source-built native fp16 support
+                 input_data[k] = v.astype(_np.float32)
+ 
+     def _convert_tensor_to_numpy(self, input_dict):
