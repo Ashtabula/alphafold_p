@@ -554,10 +554,13 @@ class MacOSPortTest(absltest.TestCase):
     # Confirm default fused Core ML Evoformer + Extra-MSA Stack were invoked.
     self.assertIsNotNone(cml_fused_runner._coreml_runtime)
     fused_calls = cml_fused_runner._coreml_runtime.call_counts
+    # Two shared Main models and four Extra models, including the separate
+    # streaming OPM tile projection.
     self.assertEqual(
         cml_fused_runner._coreml_runtime.compile_stats.get("compiled_models"),
-        5,
+        6,
     )
+    self.assertEmpty(cml_fused_runner._coreml_runtime.compile_stats["failed_subgraphs"])
     self.assertGreater(
         fused_calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/fused_block", 0),
         0,

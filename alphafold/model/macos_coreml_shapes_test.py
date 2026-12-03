@@ -1,5 +1,7 @@
 """Synthetic contract tests; these are not biological benchmark evidence."""
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 import numpy as np
 import pytest
 
@@ -278,9 +280,19 @@ def test_nonfinite_native_output_is_typed_and_never_replayed():
   assert not rt.seen and not cache.fallbacks
 
 
-def test_numerical_range_cli_diagnostic(monkeypatch,capsys):
+@pytest.fixture
+def cli_for_diagnostics():
+  # These tests inject app.run failures without invoking relaxation.
+  relax = ModuleType('alphafold.relax.relax')
+  relax.AmberRelaxation = object
+  with patch.dict(sys.modules, {relax.__name__: relax}):
+    import run_alphafold
+    yield run_alphafold
+
+
+def test_numerical_range_cli_diagnostic(monkeypatch,capsys,cli_for_diagnostics):
   import json
-  import run_alphafold as cli
+  cli = cli_for_diagnostics
   from alphafold.model.macos_coreml_numerics import CoreMLNumericalRangeError
   def fail(*args,**kwargs):
     raise CoreMLNumericalRangeError(dict(stage='native_input_cast',shape=[7,17,3]))
@@ -290,9 +302,9 @@ def test_numerical_range_cli_diagnostic(monkeypatch,capsys):
   assert json.loads(capsys.readouterr().err)['error']=='NUMERICAL_RANGE'
 
 
-def test_resource_cli_diagnostic_and_stable_nonzero(monkeypatch,capsys):
+def test_resource_cli_diagnostic_and_stable_nonzero(monkeypatch,capsys,cli_for_diagnostics):
   import json
-  import run_alphafold as cli
+  cli = cli_for_diagnostics
   from alphafold.model.macos_coreml_resources import CoreMLResourceError
   def fail(*a,**kw):
     raise CoreMLResourceError(dict(shape=[7,17,3,2,1],stage='main_specialization',
@@ -306,9 +318,12 @@ def test_resource_cli_diagnostic_and_stable_nonzero(monkeypatch,capsys):
 
 
 def test_native_live_memory_fallback(monkeypatch):
-  import psutil
   from alphafold.model import macos_coreml_resources as resources
-  monkeypatch.setattr(psutil,'virtual_memory',lambda:(_ for _ in ()).throw(RuntimeError('host_statistics64')))
+  def fail():
+    raise RuntimeError('host_statistics64')
+  psutil = ModuleType('psutil')
+  psutil.virtual_memory = fail
+  monkeypatch.setitem(sys.modules, 'psutil', psutil)
   monkeypatch.setattr(resources.platform,'system',lambda:'Darwin')
   def run(argv,**kw):
     return SimpleNamespace(stdout=('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\n'
@@ -322,7 +337,7 @@ def test_native_live_memory_fallback(monkeypatch):
 
 
 def test_live_memory_missing_psutil_falls_back_to_macos_native(monkeypatch):
-  import builtins, sys
+  import builtins
   from alphafold.model import macos_coreml_resources as resources
   if sys.platform != 'darwin':
     pytest.skip('macOS native vm_stat+hw.memsize fallback requires Darwin')
