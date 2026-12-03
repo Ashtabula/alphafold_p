@@ -8,12 +8,17 @@ weights are reused. Optional overrides:
 
 ```sh
 python3 run.py --reuse-root /path/to/verified-input-bundle
-python3 run.py --device npu --target gfp
+python3 run.py --device npu --target gfp --warm-runs 1
 python3 run.py --device gpu --target all
 python3 run.py --list
 ```
 
 No Loop session, runner ID or historical build path is needed on the command line. `npu` means the validated Apple Core ML ANE + GPU + JAX CPU hybrid, not a pure NPU model. On Mac `gpu` means the Core ML CPU_AND_GPU route with JAX CPU for the rest. On Linux/WSL2 `gpu` requires a working single NVIDIA CUDA JAX device. CPU fallback must not be reported as a successful GPU benchmark. Windows-native is not supported by this launcher.
+
+Select `gfp`, `500`, `1000`, `1500`, `2000` or `all` with `--target`.
+The GFP command above runs one cold prediction and one warm prediction.
+Explicit `--device npu` and `--device gpu` runs have no separate baseline.
+On Mac, `--device both` runs and compares the two backends.
 
 ## Assets and first run
 

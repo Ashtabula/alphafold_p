@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import gc
 import hashlib
 import os
 import pathlib
+import shutil
+import tempfile
 import time
+import traceback
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import coremltools as ct
@@ -265,6 +269,7 @@ def build_parameterized_pair_stack_coreml(
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
     tri_attn_tile: Optional[int] = None,
     protect_layer_norms: bool = False,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for the 5-op Pair Stack.
 
@@ -440,6 +445,7 @@ def build_parameterized_pair_stack_coreml(
       minimum_deployment_target=ct.target.macOS15,
       compute_precision=precision_arg,
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -456,6 +462,7 @@ def build_parameterized_msa_opm_coreml(
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
     row_attn_tile: Optional[int] = None,
     opm_tile: Optional[int] = None,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for MSA Stack + OPM."""
   S = int(num_seq)
@@ -561,6 +568,7 @@ def build_parameterized_msa_opm_coreml(
       minimum_deployment_target=ct.target.macOS15,
       compute_precision=_selective_fp16_precision(compute_precision),
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -695,6 +703,7 @@ def build_parameterized_extra_msa_row_attn_coreml(
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
     row_attn_tile: Optional[int] = None,
     protect_layer_norms: bool = False,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for Extra-MSA Row Attention."""
   S = int(chunk_seq)
@@ -750,6 +759,7 @@ def build_parameterized_extra_msa_row_attn_coreml(
       compute_precision=_selective_fp16_precision(
           compute_precision, protect_extra_norms=True) if protect_layer_norms else compute_precision,
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -762,6 +772,7 @@ def build_parameterized_extra_msa_col_global_attn_coreml(
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
     protect_layer_norms: bool = False,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for MSAColumnGlobalAttention."""
   S = int(num_seq)
@@ -829,6 +840,7 @@ def build_parameterized_extra_msa_col_global_attn_coreml(
       compute_precision=_selective_fp16_precision(
           compute_precision, protect_extra_norms=True) if protect_layer_norms else compute_precision,
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -904,6 +916,7 @@ def build_parameterized_extra_msa_trans_lr_coreml(
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
     protect_layer_norms: bool = False,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE runtime-parameterized Core ML MLProgram for Extra-MSA Transition + OPM L/R projections."""
   S = int(chunk_seq)
@@ -958,6 +971,7 @@ def build_parameterized_extra_msa_trans_lr_coreml(
       compute_precision=_selective_fp16_precision(
           compute_precision, protect_extra_norms=True) if protect_layer_norms else compute_precision,
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -969,6 +983,7 @@ def build_parameterized_opm_tile_proj_coreml(
     c_z: int = 128,
     compute_precision: Any = ct.precision.FLOAT16,
     compute_units: ct.ComputeUnit = ct.ComputeUnit.CPU_AND_GPU,
+    skip_model_load: bool = False,
 ) -> ct.models.MLModel:
   """Compiles ONE selective-FP32 residue-tiled OPM contraction + op_ow projection over S_contract."""
   S = int(s_contract)
@@ -1001,6 +1016,7 @@ def build_parameterized_opm_tile_proj_coreml(
       minimum_deployment_target=ct.target.macOS15,
       compute_precision=_selective_fp16_precision(compute_precision),
       compute_units=compute_units,
+      skip_model_load=skip_model_load,
   )
 
 
@@ -1686,6 +1702,74 @@ def build_ipa_projections_coreml(
   )
 
 
+def _disk_free_bytes(work_dir):
+  paths = {'root': pathlib.Path('/'), 'work': work_dir}
+  return {name: shutil.disk_usage(path).free for name, path in paths.items()}
+
+
+class _DiskBackedCoreMLModel:
+  """Owns a compiled graph on disk and a separately evictable loaded model."""
+
+  def __init__(self, builder, options, root, history):
+    self.builder = builder
+    self.options = options
+    self.root = root
+    self.history = history
+    self.package = None
+    self.compiled = None
+    self.model = None
+
+  def build(self):
+    if self.compiled is not None:
+      return
+    self.root.mkdir(parents=True, exist_ok=True)
+    # Every attempt owns a fresh directory. Failed products stay available
+    # for diagnostics and cannot be mistaken for a completed compilation.
+    directory = pathlib.Path(tempfile.mkdtemp(prefix=f'{self.builder.__name__}-',
+                                             dir=self.root))
+    package = directory / 'model.mlpackage'
+    phase = {'event': 'compile', 'package': str(package),
+             'disk_free_before': _disk_free_bytes(directory)}
+    self.history.append(phase)
+    start = time.perf_counter()
+    try:
+      graph = self.builder(**self.options, skip_model_load=True)
+      graph.save(str(package))
+      del graph
+      apple_path = ct.models.utils.compile_model(str(package))
+      phase['apple_managed_compiled_path'] = str(apple_path)
+      compiled = shutil.move(apple_path, directory / 'model.mlmodelc')
+      self.package = str(package)
+      self.compiled = str(compiled)
+      phase['compiled'] = self.compiled
+    finally:
+      phase.update(wall_s=time.perf_counter() - start,
+                   disk_free_after=_disk_free_bytes(directory))
+
+  def predict(self, inputs):
+    self.build()
+    if self.model is None:
+      phase = {'event': 'load', 'compiled': self.compiled,
+               'disk_free_before': _disk_free_bytes(self.root)}
+      self.history.append(phase)
+      start = time.perf_counter()
+      try:
+        self.model = ct.models.CompiledMLModel(
+            self.compiled, compute_units=self.options['compute_units'])
+      finally:
+        phase.update(wall_s=time.perf_counter() - start,
+                     disk_free_after=_disk_free_bytes(self.root))
+    return self.model.predict(inputs)
+
+  def evict(self, *, collect=True):
+    if self.model is None:
+      return False
+    self.model = None
+    if collect:
+      gc.collect()
+    return True
+
+
 def inspect_compute_plan(
     mlmodel: ct.models.MLModel,
     work_dir: str | pathlib.Path,
@@ -1693,11 +1777,19 @@ def inspect_compute_plan(
     compute_units: ct.ComputeUnit = ct.ComputeUnit.ALL,
 ) -> Dict[str, Any]:
   """Saves, compiles, and queries Apple MLComputePlan for actual device placement."""
-  work_path = pathlib.Path(work_dir)
-  work_path.mkdir(parents=True, exist_ok=True)
-  pkg_path = work_path / f"{name}.mlpackage"
-  mlmodel.save(str(pkg_path))
-  compiled_path = mlmodel.get_compiled_model_path()
+  if isinstance(mlmodel, _DiskBackedCoreMLModel):
+    if mlmodel.compiled is None:
+      return {'status': 'DEFERRED_UNTIL_FALLBACK_USE'}
+    compiled_path = mlmodel.compiled
+    pkg_path = mlmodel.package
+    if not pkg_path or not pathlib.Path(pkg_path).is_dir():
+      raise ValueError(f'Compiled Core ML model lacks package provenance: {compiled_path}')
+  else:
+    work_path = pathlib.Path(work_dir)
+    work_path.mkdir(parents=True, exist_ok=True)
+    pkg_path = work_path / f"{name}.mlpackage"
+    mlmodel.save(str(pkg_path))
+    compiled_path = mlmodel.get_compiled_model_path()
   plan = MLComputePlan.load_from_path(compiled_path, compute_units=compute_units)
 
   device_op_counts: Dict[str, int] = {}
@@ -1804,6 +1896,7 @@ class CoreMLHybridRuntime:
     if experimental_native_main and not experimental_ane_main_stack:
       raise ValueError('Native Main requires experimental ANE Main stack')
     self.experimental_native_main = bool(experimental_native_main)
+    self.release_main_stack_after_call = self.experimental_native_main
     self.surgical_main_stack = None
     self.compaction_counts = {}
     self._compact_msa_models = {}
@@ -1826,6 +1919,10 @@ class CoreMLHybridRuntime:
     self._protected_extra_pair_model: Optional[ct.models.MLModel] = None
     self._extra_shape_options = None
     self._extra_shape_models = {}
+    self._extra_msa_depth = 0
+    self._use_disk_models = False
+    self._disk_models = {}
+    self._disk_model_history = []
     self._extra_opm_s_contract: int = 0
     self._extra_opm_tile_i: int = 0
     self._pair_weights: Dict[Tuple[str, int], Dict[str, np.ndarray]] = {}
@@ -1857,6 +1954,19 @@ class CoreMLHybridRuntime:
 
   def _add_timing(self, key: str, seconds: float) -> None:
     self.stage_timings[key] = float(self.stage_timings.get(key, 0.0)) + float(seconds)
+
+  def _build_model(self, builder, *, defer=False, **options):
+    if not getattr(self, '_use_disk_models', False):
+      return builder(**options)
+    key = (builder, tuple(sorted(options.items())))
+    if key not in self._disk_models:
+      root = self.work_dir / 'disk_models' / f'gen_{self.preparation_generation}'
+      self._disk_models[key] = _DiskBackedCoreMLModel(
+          builder, options, root, self._disk_model_history)
+    model = self._disk_models[key]
+    if not defer:
+      model.build()
+    return model
 
   def prepare(
       self,
@@ -1894,16 +2004,19 @@ class CoreMLHybridRuntime:
         tuple(self.enabled_subgraphs), self.compute_precision, self.compute_units,
         self.inspect_first_layer_plan, str(self.work_dir),
         self.experimental_ane_main_stack, self.experimental_native_main, templates_enabled,
-        repr(getattr(self,'main_stack_heads',None)),
         getattr(self,'main_stack_architecture_unsupported',None),
         expected_main_seq, compact_extra_msa,
     )
-    if self._preparation_key == preparation_key:
+    if self._preparation_key == (*preparation_key, repr(getattr(self, 'main_stack_heads', None))):
       return self.compile_stats
 
     self.close()
     self.compute_plans.clear()
     self.preparation_generation += 1
+    self._use_disk_models = bool(
+        self.experimental_ane_main_stack and not templates_enabled
+        and not getattr(self, 'main_stack_architecture_unsupported', None))
+    self._disk_model_history = []
     t0 = time.perf_counter()
     compiled_count = 0
     failed_subgraphs: List[str] = []
@@ -1982,11 +2095,13 @@ class CoreMLHybridRuntime:
             compute_precision=self.compute_precision,
             compute_units=self.compute_units,
         )
-        self._fused_pair_model = build_parameterized_pair_stack_coreml(**pair_options)
+        defer_pair = self._use_disk_models and compact_extra_msa
+        self._fused_pair_model = self._build_model(
+            build_parameterized_pair_stack_coreml, defer=defer_pair, **pair_options)
         self._add_timing("compile_fused_pair_s", time.perf_counter() - t_stage)
         self._emit_progress("compile_done", subgraph="evoformer_pair_stack_fused", elapsed_s=time.perf_counter() - t_stage)
         self._fused_pair_shape = (num_res, num_res, c_z)
-        compiled_count += 1
+        compiled_count += int(not defer_pair)
         if self.inspect_first_layer_plan:
           self.compute_plans["evoformer_pair_stack_fused"] = inspect_compute_plan(
               self._fused_pair_model,
@@ -2024,7 +2139,8 @@ class CoreMLHybridRuntime:
 
         self._emit_progress("compile_start", subgraph="evoformer_msa_opm_fused", shape=[num_seq, num_res, c_m, c_z])
         t_stage = time.perf_counter()
-        self._fused_msa_opm_model = build_parameterized_msa_opm_coreml(
+        self._fused_msa_opm_model = self._build_model(
+            build_parameterized_msa_opm_coreml, defer=self._use_disk_models,
             num_seq=num_seq,
             num_res=num_res,
             c_m=c_m,
@@ -2042,7 +2158,7 @@ class CoreMLHybridRuntime:
         self._msa_model_options = dict(num_res=num_res, c_m=c_m, c_z=c_z,
             num_head=num_head, c_head=c_head, c_trans=c_trans, c_outer=c_outer,
             compute_precision=self.compute_precision, compute_units=self.compute_units)
-        compiled_count += 1
+        compiled_count += int(not self._use_disk_models)
         if self.inspect_first_layer_plan:
           self.compute_plans["evoformer_msa_opm_fused"] = inspect_compute_plan(
               self._fused_msa_opm_model,
@@ -2091,7 +2207,8 @@ class CoreMLHybridRuntime:
         self._emit_progress("compile_start", subgraph="extra_msa_block_fused", shape=[num_extra_seq, num_res, ec_m, ec_z], chunk_seq=chunk_s, chunk_res=chunk_r)
         t_stage = time.perf_counter()
         safeguard = {"protect_layer_norms": True} if compact_extra_msa else {}
-        self._fused_extra_row_model = build_parameterized_extra_msa_row_attn_coreml(
+        self._fused_extra_row_model = self._build_model(
+            build_parameterized_extra_msa_row_attn_coreml,
             chunk_seq=chunk_s,
             num_res=num_res,
             c_m=ec_m,
@@ -2112,10 +2229,12 @@ class CoreMLHybridRuntime:
             **safeguard,
         )
         if not compact_extra_msa:
-          self._fused_extra_col_model = build_parameterized_extra_msa_col_global_attn_coreml(
+          self._fused_extra_col_model = self._build_model(
+              build_parameterized_extra_msa_col_global_attn_coreml,
               num_seq=num_extra_seq, **column_options)
           compiled_count += 1
-        self._fused_extra_trans_lr_model = build_parameterized_extra_msa_trans_lr_coreml(
+        self._fused_extra_trans_lr_model = self._build_model(
+            build_parameterized_extra_msa_trans_lr_coreml,
             chunk_seq=chunk_s,
             num_res=num_res,
             c_m=ec_m,
@@ -2141,11 +2260,13 @@ class CoreMLHybridRuntime:
             compute_units=self.compute_units,
         )
         if compact_extra_msa:
-          self._protected_extra_pair_model = build_parameterized_pair_stack_coreml(
+          self._protected_extra_pair_model = self._build_model(
+              build_parameterized_pair_stack_coreml,
               **pair_options, **safeguard)
           self._extra_shape_options = column_options, opm_options
         else:
-          self._fused_extra_opm_tile_model = build_parameterized_opm_tile_proj_coreml(
+          self._fused_extra_opm_tile_model = self._build_model(
+              build_parameterized_opm_tile_proj_coreml,
               s_contract=opm_s_contract, **opm_options)
         compiled_count += 1
         self._fused_extra_trans_opm_model = self._fused_extra_trans_lr_model
@@ -2155,6 +2276,7 @@ class CoreMLHybridRuntime:
         self._emit_progress("compile_done", subgraph="extra_msa_block_fused", elapsed_s=time.perf_counter() - t_stage)
 
         self._fused_extra_msa_shape = (num_extra_seq, num_res, ec_m)
+        self._extra_msa_depth = num_extra_blocks
         self._extra_msa_chunk_seq = chunk_s
         self._extra_msa_chunk_res = chunk_r
 
@@ -2172,12 +2294,9 @@ class CoreMLHybridRuntime:
               self.compute_units,
           )
           if compact_extra_msa:
-            try:
-              self.compute_plans["extra_msa_pair_stack_fused"] = inspect_compute_plan(
-                  self._protected_extra_pair_model, self.work_dir,
-                  f"hybrid_extra_pair_n{num_res}_{self.precision_name}", self.compute_units)
-            except Exception as exc:
-              self.compute_plans["extra_msa_pair_stack_fused"] = {"error": repr(exc)}
+            self.compute_plans["extra_msa_pair_stack_fused"] = inspect_compute_plan(
+                self._protected_extra_pair_model, self.work_dir,
+                f"hybrid_extra_pair_n{num_res}_{self.precision_name}", self.compute_units)
           else:
             self.compute_plans["extra_msa_col_global_attn_fused"] = inspect_compute_plan(
                 self._fused_extra_col_model, self.work_dir,
@@ -2202,6 +2321,7 @@ class CoreMLHybridRuntime:
         self._extra_opm_s_contract = 0
         self._extra_opm_tile_i = 0
         self._fused_extra_msa_shape = None
+        self._extra_msa_depth = 0
         self._extra_msa_weights.clear()
         failed_subgraphs.append(f"extra_msa_block_fused: {exc!r}")
 
@@ -2324,6 +2444,7 @@ class CoreMLHybridRuntime:
         "enabled_subgraphs": list(self.enabled_subgraphs),
         "work_dir": str(self.work_dir),
         "failed_subgraphs": failed_subgraphs,
+        "disk_model_events": self._disk_model_history,
     }
     if self.experimental_ane_main_stack:
       self.compile_stats['main_stack_prepare_admission']=admission
@@ -2340,12 +2461,14 @@ class CoreMLHybridRuntime:
           reject_allocation_failure(exc, 'main_stack_preparation')
           self.surgical_main_stack = None
           self.compact_main_msa = False
+          failed_subgraphs.append(f"experimental_main_stack: {exc!r}")
           self.fallback_counts['experimental_main_stack_prepare'] = self.fallback_counts.get(
               'experimental_main_stack_prepare', 0) + 1
           self.compile_stats['experimental_main_stack_error'] = repr(exc)
     # A partial failure must remain retryable, including at the same shape.
     if not failed_subgraphs:
-      self._preparation_key = preparation_key
+      # Admission can infer head counts from the weights on the first call.
+      self._preparation_key = (*preparation_key, repr(getattr(self, 'main_stack_heads', None)))
     return self.compile_stats
 
   def _shape_matches(
@@ -2531,9 +2654,12 @@ class CoreMLHybridRuntime:
       column_options, opm_options = self._extra_shape_options
       self._emit_progress("compile_start", subgraph="extra_msa_compact_shape", rows=rows)
       try:
-        column = build_parameterized_extra_msa_col_global_attn_coreml(
+        column = CoreMLHybridRuntime._build_model(
+            self, build_parameterized_extra_msa_col_global_attn_coreml,
             num_seq=rows, **column_options)
-        opm = build_parameterized_opm_tile_proj_coreml(s_contract=contract_rows, **opm_options)
+        opm = CoreMLHybridRuntime._build_model(
+            self, build_parameterized_opm_tile_proj_coreml,
+            s_contract=contract_rows, **opm_options)
       except Exception as exc:
         from alphafold.model.macos_coreml_resources import resource_failure
         failure = resource_failure(
@@ -2565,6 +2691,83 @@ class CoreMLHybridRuntime:
             (module_path, index) in self._pair_weights for index in range(depth))
     )
 
+  def has_raw_extra_msa_stack(self, module_path, msa_shape, pair_shape, depth, batch):
+    if not self._use_disk_models or depth < 1:
+      return False
+    import jax.numpy as jnp
+    from alphafold.model.msa_compaction import RAW_EXTRA_KEYS
+
+    return (
+        all(batch[key].ndim == 2 and batch[key].shape == msa_shape[:2]
+            for key in RAW_EXTRA_KEYS)
+        and batch['target_feat'].dtype == jnp.float32
+        and jnp.issubdtype(batch['extra_msa'].dtype, jnp.integer)
+        and jnp.result_type(batch['extra_has_deletion'], batch['extra_deletion_value'],
+                            jnp.float32) == jnp.float32
+        and self.has_fused_extra_msa_block(module_path, msa_shape, pair_shape)
+        and all((module_path, index) in self._extra_msa_weights
+                and (module_path, index) in self._pair_weights for index in range(depth))
+    )
+
+  def evict_extra_msa_models(self):
+    extra_models = (
+        self._fused_extra_row_model, self._fused_extra_col_model,
+        self._fused_extra_trans_lr_model, self._fused_extra_opm_tile_model,
+        self._protected_extra_pair_model or self._fused_pair_model,
+    )
+    self._evict_disk_models((*extra_models, *(model for models in
+                            self._extra_shape_models.values() for model in models)))
+
+  def finish_extra_msa_block(self, index):
+    """Release Extra models after the last dense block or a callback failure."""
+    if index + 1 == self._extra_msa_depth or self.last_runtime_error is not None:
+      self.evict_extra_msa_models()
+
+  @staticmethod
+  def _evict_disk_models(models):
+    released = False
+    for model in models:
+      if isinstance(model, _DiskBackedCoreMLModel) and model.evict(collect=False):
+        released = True
+    if released:
+      gc.collect()
+
+  def run_raw_extra_msa_stack(self, module_path, depth, project, msa, has_deletion,
+                              deletion_value, mask, pair, pair_mask, weights, bias):
+    """Project raw Extra features into owned staging and return only Pair."""
+    from alphafold.model.msa_compaction import project_extra_msa, raw_extra_msa_plan
+
+    if self.last_runtime_error is not None:
+      return np.zeros(pair.shape, dtype=pair.dtype)
+    owned = owned_mask = None
+    try:
+      msa, has_deletion, deletion_value, mask, pair, pair_mask, weights, bias = map(
+          np.asarray, (msa, has_deletion, deletion_value, mask, pair,
+                       pair_mask, weights, bias))
+      if self._extra_shape_options is None:
+        keep, reason = None, 'dense_specialization'
+      else:
+        keep, reason = raw_extra_msa_plan(
+            msa, has_deletion, deletion_value, mask, weights, bias)
+      owned = project_extra_msa(project, (msa, has_deletion, deletion_value),
+                                weights, bias, keep)
+      owned_mask = (_as_c_f32(mask) if keep is None
+                    else np.ascontiguousarray(mask[keep], dtype=np.float32))
+      counter = f'extra_msa/{reason}'
+      self.compaction_counts[counter] = self.compaction_counts.get(counter, 0) + 1
+      for index in range(depth):
+        owned, pair = self.run_extra_msa_block_fused(
+            module_path, index, owned, owned_mask, pair, pair_mask, owned_msa=True)
+    except Exception as exc:
+      traceback.clear_frames(exc.__traceback__)
+      self.last_runtime_error = exc
+    finally:
+      del owned, owned_mask
+      self.evict_extra_msa_models()
+    if self.last_runtime_error is None:
+      return pair
+    return np.zeros(pair.shape, dtype=pair.dtype)
+
   def run_compact_extra_msa_stack(self, module_path, depth, msa, mask, pair, pair_mask):
     """Use one writable staging buffer and return only the Pair activation."""
     from alphafold.model.msa_compaction import extra_msa_plan
@@ -2582,10 +2785,19 @@ class CoreMLHybridRuntime:
     counter = f"extra_msa/{reason}"
     self.compaction_counts[counter] = self.compaction_counts.get(counter, 0) + 1
     self._add_timing("extra_copy_s", time.perf_counter() - start)
-    for index in range(depth):
-      msa, pair = self.run_extra_msa_block_fused(
-          module_path, index, msa, mask, pair, pair_mask, owned_msa=True)
-    return pair
+    try:
+      for index in range(depth):
+        msa, pair = self.run_extra_msa_block_fused(
+            module_path, index, msa, mask, pair, pair_mask, owned_msa=True)
+      return pair
+    except Exception as exc:
+      traceback.clear_frames(exc.__traceback__)
+      raise
+    finally:
+      del msa, mask
+      evict = getattr(self, 'evict_extra_msa_models', None)
+      if evict is not None:
+        evict()
 
   def run_extra_msa_block_fused(
       self,
@@ -2877,6 +3089,9 @@ class CoreMLHybridRuntime:
     self._protected_extra_pair_model = None
     self._extra_shape_options = None
     self._extra_shape_models.clear()
+    self._extra_msa_depth = 0
+    self._evict_disk_models(self._disk_models.values())
+    self._disk_models.clear()
     self._extra_opm_s_contract = 0
     self._extra_opm_tile_i = 0
     self._pair_weights.clear()

@@ -19,6 +19,15 @@ assets. The source checkout includes FASTA and MSA for every target.
 macOS defaults to serial GPU then Hybrid for each target; Linux/WSL defaults
 to NVIDIA CUDA. Use `--device gpu|npu|both` (both/npu on Mac only) or
 `--target gfp|500|1000|1500|2000|all` for focused tests.
+This command runs GFP alone on Apple Silicon with one cold and one warm prediction.
+
+```sh
+python3 run.py --device npu --target gfp --warm-runs 1
+```
+
+An explicit `--device npu` or `--device gpu` runs just the requested backend
+with no separate baseline. `--device gpu` uses Core ML GPU on Mac and requires
+one NVIDIA CUDA device on Linux/WSL. A failed run returns a nonzero exit status.
 Each target/backend runs one cold and one warm prediction by default.
 A 15-second Terminal heartbeat reports elapsed time, phase, process memory,
 system swap and observed Core ML block completions when available; native

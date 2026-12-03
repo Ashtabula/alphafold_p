@@ -22,7 +22,7 @@ from scripts.direct_process import failure_status
 
 class LauncherContracts(unittest.TestCase):
   def setUp(self):
-    scratch = ROOT/'.loop/runtime/launcher-contracts'
+    scratch = Path(os.environ.get('LOOP_BUILD_ROOT', ROOT/'.loop/runtime'))/'launcher-contracts'
     scratch.mkdir(parents=True, exist_ok=True)
     self.root = Path(tempfile.mkdtemp(dir=scratch))
     (self.root/'scripts').mkdir()
@@ -122,6 +122,7 @@ class LauncherContracts(unittest.TestCase):
     for option in ('--coreml_experimental_native_main', '--coreml_experimental_native_main=true'):
       with mock.patch.dict(sys.modules, {builder.__name__: builder}), \
            mock.patch.object(sys, 'argv', ['run_alphafold.py', option]):
+        sys.modules.pop('coremltools', None)
         exec(compile(ast.Module(body=[bootstrap], type_ignores=[]), '<bootstrap>', 'exec'),
             {'__name__': '__main__', 'sys': sys})
       builder.enable_native_fp16_bridge.assert_called_with('/verified/build', native_main=True)

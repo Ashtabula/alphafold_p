@@ -1,11 +1,16 @@
 """Nonintrusive benchmark heartbeat and matched Mac replay comparison."""
 import json
+import os
 import resource
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+
+HEARTBEAT_ENV = ('LOOP_TASK_HEARTBEAT_PATH', 'LOOP_TASK_HEARTBEAT_RUN_ID',
+                 'LOOP_TASK_HEARTBEAT_CYCLE', 'LOOP_TASK_HEARTBEAT_ATTEMPT_ID')
 
 
 def backend_plan(device, platform, prepare=False):
@@ -39,6 +44,33 @@ class Pulse:
         self.label,self.output,self.peak,self.counts,self.interval=label,output,peak,counts,interval
         self.stop=threading.Event(); self.thread=None; self.lock=threading.Lock()
         self.started=time.monotonic(); self.stage=('initialization',self.started,False,None)
+        self.heartbeat_sent = None
+
+    def _emit_task_heartbeat(self, sample):
+        if self.output is None or not all(os.environ.get(key) for key in HEARTBEAT_ENV):
+            return
+        now = time.monotonic()
+        if self.heartbeat_sent is not None and now - self.heartbeat_sent < 30:
+            return
+        path, run, cycle, attempt = (os.environ[key] for key in HEARTBEAT_ENV)
+        label = sample['stage']
+        if label == 'cold' or label.startswith('warm '):
+            stage = 'inference'
+        elif label == 'model_loading':
+            stage = label
+        else:
+            stage = 'preparing'
+        payload = dict(run_id=run, cycle=int(cycle), attempt_id=attempt,
+                       timestamp=int(sample['timestamp_unix_s']), stage=stage)
+        if sample['rss_bytes'] is not None:
+            payload['rss_bytes'] = sample['rss_bytes']
+        if sample['main_blocks_observed'] is not None:
+            payload.update(completed_units=sample['main_blocks_observed'], total_units=192)
+        path = Path(path)
+        temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        temporary.write_text(json.dumps(payload) + '\n')
+        temporary.replace(path)
+        self.heartbeat_sent = now
 
     def set_stage(self,stage,prediction=False):
         baseline=self.counts() if prediction and self.counts else None
@@ -49,7 +81,6 @@ class Pulse:
         with self.lock: stage,began,prediction,baseline=self.stage
         counts=self.counts() if prediction and self.counts else None
         observed=None if counts is None else [max(0,v-b) for v,b in zip(counts,baseline or (0,0))]
-        import os
         raw=command(['ps','-o','rss=','-p',str(os.getpid())]); rss=int(raw)*1024 if raw and raw.isdigit() else None
         return dict(label=self.label,stage=stage,elapsed_s=round(time.monotonic()-self.started,1),stage_elapsed_s=round(time.monotonic()-began,1),rss_bytes=rss,peak_rss_bytes=self.peak() if self.peak else None,system_swap=swap_status(),main_blocks_observed=observed[0] if observed else None,extra_blocks_observed=observed[1] if observed else None,ane_utilization='UNMEASURED',timestamp_unix_s=time.time())
 
@@ -62,6 +93,7 @@ class Pulse:
             print(f"[{self.label}] {d['stage']} | elapsed {d['elapsed_s']:.0f}s | stage {d['stage_elapsed_s']:.0f}s | RSS {rss} | peak {peak} | swap {d['system_swap'] or 'unavailable'}{blocks}",flush=True)
             if self.output is not None:
                 tmp=self.output.with_suffix('.tmp'); tmp.write_text(json.dumps(d,sort_keys=True)+'\n'); tmp.replace(self.output)
+            self._emit_task_heartbeat(d)
         except Exception as exc: print(f'[{self.label}] telemetry unavailable: {exc!r}',file=sys.stderr,flush=True)
 
     def start(self):

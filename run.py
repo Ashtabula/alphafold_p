@@ -34,7 +34,10 @@ def main():
     if any(x in rest for x in ('--help','-h','--list')):
         print(__doc__)
         print('python3 run.py [--device gpu|npu|both] [--target gfp|500|1000|1500|2000|all]')
-        print('Default: auto-provision; all five targets; macOS GPU + Hybrid serially / Linux CUDA GPU; bundled MSAs')
+        print('On Apple Silicon, run GFP with python3 run.py --device npu --target gfp --warm-runs 1')
+        print('Default: auto-provision and run all five bundled targets. macOS runs GPU then Hybrid; Linux/WSL uses NVIDIA CUDA.')
+        print('Explicit --device npu or --device gpu runs only that backend, with no baseline.')
+        print('Each target and backend runs one cold prediction plus --warm-runs N (default 1). Failures return a nonzero exit status.')
         print('No prepare step required. Optional --prepare provisions without inference; --install-only provisions software only.')
         print('--managed-python --asset-dir PATH --reuse-root PATH --warm-runs N')
         print('Targets: GFP238, T1079/505, T1061/949, P11388/1531, T1044/2180')

@@ -556,7 +556,7 @@ class MacOSPortTest(absltest.TestCase):
     fused_calls = cml_fused_runner._coreml_runtime.call_counts
     self.assertEqual(
         cml_fused_runner._coreml_runtime.compile_stats.get("compiled_models"),
-        5,
+        6,  # Main Pair and MSA/OPM, plus Extra row, column, transition and OPM.
     )
     self.assertGreater(
         fused_calls.get("alphafold/alphafold_iteration/evoformer/evoformer_iteration/fused_block", 0),

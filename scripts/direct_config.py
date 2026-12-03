@@ -14,7 +14,9 @@ def load_config():
   for key in ('build', 'dependency_build', 'python', 'control'):
     if key in config:
       value = Path(config[key]).expanduser()
-      config[key] = str((value if value.is_absolute() else path.parent/value).resolve())
+      value = value if value.is_absolute() else path.parent / value
+      # Python uses the invoked venv path to find pyvenv.cfg.
+      config[key] = os.path.abspath(value) if key == 'python' else str(value.resolve())
   if not Path(config['build']).is_relative_to(ROOT/'.loop/runtime'):
     raise ValueError('Explicit build/cache/output paths must stay inside this clone under .loop/runtime')
   return config

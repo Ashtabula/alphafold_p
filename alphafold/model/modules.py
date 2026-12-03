@@ -23,6 +23,7 @@ from alphafold.model import all_atom
 from alphafold.model import common_modules
 from alphafold.model import folding
 from alphafold.model import layer_stack
+from alphafold.model import msa_compaction
 from alphafold.model import lddt
 from alphafold.model import mapping
 from alphafold.model import prng
@@ -1935,6 +1936,10 @@ class EvoformerIteration(hk.Module):
                 np.zeros(msa_np.shape, dtype=msa_np.dtype),
                 np.zeros(pair_np.shape, dtype=pair_np.dtype),
             )
+          finally:
+            finish = getattr(rt, 'finish_extra_msa_block', None)
+            if finish is not None:
+              finish(int(idx_np))
 
         msa_out, pair_out = jax.pure_callback(
             _extra_fused_cb,
@@ -2094,6 +2099,14 @@ class EvoformerIteration(hk.Module):
     return {'msa': msa_act, 'pair': pair_act}
 
 
+class _ExtraMsaProjectionParameters(hk.Module):
+  """Reads the existing Extra MSA Linear parameters during apply."""
+
+  def __call__(self, channels):
+    return (hk.get_parameter('weights', (25, channels), jnp.float32),
+            hk.get_parameter('bias', (channels,), jnp.float32))
+
+
 class EmbeddingsAndEvoformer(hk.Module):
   """Embeds the input data and runs Evoformer.
 
@@ -2114,18 +2127,38 @@ class EmbeddingsAndEvoformer(hk.Module):
     if safe_key is None:
       safe_key = prng.SafeKey(hk.next_rng_key())
 
-    # Embed clustered MSA.
-    # Jumper et al. (2021) Suppl. Alg. 2 "Inference" line 5
-    # Jumper et al. (2021) Suppl. Alg. 3 "InputEmbedder"
-    preprocess_1d = common_modules.Linear(c.msa_channel, name='preprocess_1d')(
-        batch['target_feat']
-    )
+    extra_runtime = _get_active_coreml_runtime()
+    extra_depth = c.extra_msa_stack_num_block
+    fused_extra_allowed = (not is_training and not hk.running_init()
+                           and not c.evoformer.outer_product_mean.first)
+    has_raw_stack = getattr(extra_runtime, 'has_raw_extra_msa_stack', None)
+    extra_msa_stack_iteration = None
+    raw_extra = False
+    if (fused_extra_allowed and has_raw_stack is not None
+        and all(key in batch for key in msa_compaction.RAW_EXTRA_KEYS)):
+      extra_msa_stack_iteration = EvoformerIteration(
+          c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
+      residues = batch['target_feat'].shape[0]
+      raw_extra = has_raw_stack(
+          extra_msa_stack_iteration.module_name,
+          (*batch['extra_msa'].shape, c.extra_msa_channel),
+          (residues, residues, c.pair_channel), extra_depth, batch)
 
-    preprocess_msa = common_modules.Linear(
-        c.msa_channel, name='preprocess_msa'
-    )(batch['msa_feat'])
+    def embed_clustered_msa(target_feat, msa_feat):
+      # Jumper et al. (2021) Suppl. Alg. 3 "InputEmbedder"
+      target = common_modules.Linear(c.msa_channel, name='preprocess_1d')(target_feat)
+      msa = common_modules.Linear(c.msa_channel, name='preprocess_msa')(msa_feat)
+      return jnp.expand_dims(target, axis=0) + msa
 
-    msa_activations = jnp.expand_dims(preprocess_1d, axis=0) + preprocess_msa
+    def recycle_first_row(msa, previous_row):
+      previous_row = common_modules.LayerNorm(
+          axis=[-1], create_scale=True, create_offset=True,
+          name='prev_msa_first_row_norm',
+      )(previous_row)
+      return msa.at[0].add(previous_row)
+
+    if not raw_extra:
+      msa_activations = embed_clustered_msa(batch['target_feat'], batch['msa_feat'])
 
     left_single = common_modules.Linear(c.pair_channel, name='left_single')(
         batch['target_feat']
@@ -2149,13 +2182,8 @@ class EmbeddingsAndEvoformer(hk.Module):
       )(dgram)
 
     if c.recycle_features:
-      prev_msa_first_row = common_modules.LayerNorm(
-          axis=[-1],
-          create_scale=True,
-          create_offset=True,
-          name='prev_msa_first_row_norm',
-      )(batch['prev_msa_first_row'])
-      msa_activations = msa_activations.at[0].add(prev_msa_first_row)
+      if not raw_extra:
+        msa_activations = recycle_first_row(msa_activations, batch['prev_msa_first_row'])
 
       pair_activations += common_modules.LayerNorm(
           axis=[-1],
@@ -2193,65 +2221,82 @@ class EmbeddingsAndEvoformer(hk.Module):
 
       pair_activations += template_pair_representation
 
-    # Embed extra MSA features.
-    # Jumper et al. (2021) Suppl. Alg. 2 "Inference" lines 14-16
-    extra_msa_feat = create_extra_msa_feature(batch)
-    extra_msa_activations = common_modules.Linear(
-        c.extra_msa_channel, name='extra_msa_activations'
-    )(extra_msa_feat)
-
-    # Extra MSA Stack.
     # Jumper et al. (2021) Suppl. Alg. 18 "ExtraMsaStack"
-    extra_msa_stack_input = {
-        'msa': extra_msa_activations,
-        'pair': pair_activations,
-    }
+    if raw_extra:
+      weights, bias = _ExtraMsaProjectionParameters(
+          name='extra_msa_activations')(c.extra_msa_channel)
+      raw = tuple(batch[key] for key in msa_compaction.RAW_EXTRA_KEYS)
+      project = msa_compaction.compile_extra_projection(
+          residues, c.extra_msa_channel, *(value.dtype for value in raw[:3]))
+      extra_path = extra_msa_stack_iteration.module_name
 
-    extra_msa_stack_iteration = EvoformerIteration(
-        c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack'
-    )
-
-    def extra_msa_stack_fn(x):
-      act, safe_key = x
-      safe_key, safe_subkey = safe_key.split()
-      extra_evoformer_output = extra_msa_stack_iteration(
-          activations=act,
-          masks={'msa': batch['extra_msa_mask'], 'pair': mask_2d},
-          is_training=is_training,
-          safe_key=safe_subkey,
-      )
-      return (extra_evoformer_output, safe_key)
-
-    if gc.use_remat:
-      extra_msa_stack_fn = hk.remat(extra_msa_stack_fn)
-
-    extra_runtime = _get_active_coreml_runtime()
-    extra_path = extra_msa_stack_iteration.module_name
-    extra_depth = c.extra_msa_stack_num_block
-    has_compact_stack = getattr(extra_runtime, 'has_compact_extra_msa_stack', None)
-    if (has_compact_stack is not None and not is_training and not hk.running_init()
-        and not c.evoformer.outer_product_mean.first
-        and has_compact_stack(extra_path, extra_msa_activations.shape,
-                              pair_activations.shape, extra_depth)):
-      def _extra_stack_callback(m, mm, z, zm):
-        if extra_runtime.last_runtime_error is None:
-          try:
-            m, mm, z, zm = map(np.asarray, (m, mm, z, zm))
-            return extra_runtime.run_compact_extra_msa_stack(extra_path, extra_depth, m, mm, z, zm)
-          except Exception as exc:  # pylint: disable=broad-except
-            extra_runtime.last_runtime_error = exc
-        return np.zeros(z.shape, dtype=z.dtype)
+      def _raw_extra_callback(msa, has_deletion, deletion_value, mask, pair,
+                              pair_mask, weights, bias):
+        return extra_runtime.run_raw_extra_msa_stack(
+            extra_path, extra_depth, project, msa, has_deletion, deletion_value,
+            mask, pair, pair_mask, weights, bias)
 
       pair_activations = jax.pure_callback(
-          _extra_stack_callback,
+          _raw_extra_callback,
           jax.ShapeDtypeStruct(pair_activations.shape, pair_activations.dtype),
-          extra_msa_activations, batch['extra_msa_mask'], pair_activations, mask_2d)
+          *raw, pair_activations, mask_2d, weights, bias)
       for _ in range(extra_depth):
         safe_key, _ = safe_key.split()
+
+      # Prevent the large Main MSA activation from being formed during Extra.
+      pair_activations, target_feat, msa_feat = jax.lax.optimization_barrier(
+          (pair_activations, batch['target_feat'], batch['msa_feat']))
+      if c.recycle_features:
+        pair_activations, previous_row = jax.lax.optimization_barrier(
+            (pair_activations, batch['prev_msa_first_row']))
+      msa_activations = embed_clustered_msa(target_feat, msa_feat)
+      if c.recycle_features:
+        msa_activations = recycle_first_row(msa_activations, previous_row)
     else:
-      extra_msa_stack = layer_stack.layer_stack(extra_depth)(extra_msa_stack_fn)
-      extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
-      pair_activations = extra_msa_output['pair']
+      extra_msa_activations = common_modules.Linear(
+          c.extra_msa_channel, name='extra_msa_activations'
+      )(create_extra_msa_feature(batch))
+      if extra_msa_stack_iteration is None:
+        extra_msa_stack_iteration = EvoformerIteration(
+            c.evoformer, gc, is_extra_msa=True, name='extra_msa_stack')
+      extra_path = extra_msa_stack_iteration.module_name
+      has_compact_stack = getattr(extra_runtime, 'has_compact_extra_msa_stack', None)
+      if (fused_extra_allowed and has_compact_stack is not None
+          and has_compact_stack(extra_path, extra_msa_activations.shape,
+                                pair_activations.shape, extra_depth)):
+        def _extra_stack_callback(m, mm, z, zm):
+          if extra_runtime.last_runtime_error is None:
+            try:
+              m, mm, z, zm = map(np.asarray, (m, mm, z, zm))
+              return extra_runtime.run_compact_extra_msa_stack(extra_path, extra_depth, m, mm, z, zm)
+            except Exception as exc:  # pylint: disable=broad-except
+              extra_runtime.last_runtime_error = exc
+          return np.zeros(z.shape, dtype=z.dtype)
+
+        pair_activations = jax.pure_callback(
+            _extra_stack_callback,
+            jax.ShapeDtypeStruct(pair_activations.shape, pair_activations.dtype),
+            extra_msa_activations, batch['extra_msa_mask'], pair_activations, mask_2d)
+        for _ in range(extra_depth):
+          safe_key, _ = safe_key.split()
+      else:
+        def extra_msa_stack_fn(x):
+          act, safe_key = x
+          safe_key, safe_subkey = safe_key.split()
+          extra_evoformer_output = extra_msa_stack_iteration(
+              activations=act,
+              masks={'msa': batch['extra_msa_mask'], 'pair': mask_2d},
+              is_training=is_training,
+              safe_key=safe_subkey,
+          )
+          return (extra_evoformer_output, safe_key)
+
+        if gc.use_remat:
+          extra_msa_stack_fn = hk.remat(extra_msa_stack_fn)
+        extra_msa_stack = layer_stack.layer_stack(extra_depth)(extra_msa_stack_fn)
+        extra_msa_stack_input = {'msa': extra_msa_activations, 'pair': pair_activations}
+        extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
+        pair_activations = extra_msa_output['pair']
 
     evoformer_input = {
         'msa': msa_activations,
@@ -2350,13 +2395,21 @@ class EmbeddingsAndEvoformer(hk.Module):
       # Extra, templates and the structure module keep their original paths.
       msa_entry, pair_entry = evoformer_input['msa'], evoformer_input['pair']
       stack_dtype = jnp.float16 if surgical_stack.dtype == np.float16 else jnp.float32
-      def _stack_cb(m, mm, z, pm, original_m, original_z):
-        return surgical_stack(stack_path, m, mm, z, pm, original_entry=(original_m, original_z))
+      def _stack_cb(m, mm, z, pm):
+        if getattr(rt, 'last_runtime_error', None) is not None:
+          return (np.zeros(m.shape, dtype=stack_dtype),
+                  np.zeros(z.shape, dtype=stack_dtype))
+        original_entry = np.asarray(m), np.asarray(z)
+        with np.errstate(over='ignore', invalid='ignore'):
+          m, z = (np.array(value, dtype=surgical_stack.dtype, order='C', copy=True)
+                  for value in original_entry)
+        return surgical_stack(
+            stack_path, m, np.asarray(mm), z, np.asarray(pm),
+            original_entry=original_entry, owned_entry=True)
       msa_stack, pair_stack = jax.pure_callback(_stack_cb,
           (jax.ShapeDtypeStruct(msa_entry.shape, stack_dtype),
            jax.ShapeDtypeStruct(pair_entry.shape, stack_dtype)),
-          msa_entry.astype(stack_dtype), evoformer_masks['msa'],
-          pair_entry.astype(stack_dtype), evoformer_masks['pair'], msa_entry, pair_entry)
+          msa_entry, evoformer_masks['msa'], pair_entry, evoformer_masks['pair'])
       evoformer_output = dict(msa=msa_stack.astype(msa_entry.dtype),
                               pair=pair_stack.astype(pair_entry.dtype))
       for _ in range(c.evoformer_num_block):safe_key, _ = safe_key.split()

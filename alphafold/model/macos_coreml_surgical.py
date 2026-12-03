@@ -82,7 +82,7 @@ class SurgicalMainStack:
         self.runtime.has_fused_evoformer_block(path,msa_shape=mshape,pair_shape=zshape) and
         all((path,i) in self.weights for i in range(layers)))
 
-  def __call__(self,path,m,mask,z,pmask,original_entry=None):
+  def __call__(self,path,m,mask,z,pmask,original_entry=None,owned_entry=False):
     reason='disabled_after_native_error';plan=None
     if not self.disabled:
       try:
@@ -98,20 +98,32 @@ class SurgicalMainStack:
     if plan is not None:
       kept,inverse=plan
       try:
-        native=lambda a:np.array(a,dtype=self.dtype,order='C',copy=True)
-        feed=dict(msa_act=native(m[kept]),msa_mask=np.array(mask[kept],dtype=np.float32,order='C',copy=True),
-            pair_act=native(z),pair_mask=np.array(pmask,dtype=np.float32,order='C',copy=True))
+        dense = len(kept) == m.shape[0]
+        owns_entry = dense and owned_entry and self.native_runner is not None
+        feed = dict(
+            msa_act=np.array(m if dense else m[kept], dtype=self.dtype,
+                             order='C', copy=not owns_entry),
+            msa_mask=np.array(mask if dense else mask[kept], dtype=np.float32,
+                              order='C', copy=True),
+            pair_act=np.array(z, dtype=self.dtype, order='C', copy=not owns_entry),
+            pair_mask=np.array(pmask, dtype=np.float32, order='C', copy=True),
+        )
         for name in ('msa_act','pair_act'):
           require_finite(feed[name],stage='native_input_cast',tensor=name)
         if self.native_runner is not None:
           if getattr(self,'native_parameter_path',path)!=path:
             raise ValueError('Native stack parameter path mismatch')
-          out=self.native_runner.predict(feed)
+          shapes = {key: feed[key].shape for key in ('msa_act', 'pair_act')}
+          try:
+            out = self.native_runner.predict(feed)
+          finally:
+            feed.clear()
+          feed = {}
           self.native_timings.append({k:out[k] for k in ('native_wall_s','stage_s','backing_matches') if k in out})
           for key,name in [('msa_act','msa_out'),('pair_act','pair_out')]:
             value=out[name]
             require_finite(value,stage='native_main_output',tensor=name)
-            if value.dtype!=self.dtype or value.shape!=feed[key].shape:
+            if value.dtype!=self.dtype or value.shape!=shapes[key]:
               raise ValueError('Invalid native loop output contract')
             feed[key]=value
         else:
@@ -126,7 +138,9 @@ class SurgicalMainStack:
                 raise ValueError('Invalid native stack output contract')
               feed[target]=out
         self.calls+=1;self.executed_layers+=self.layers
-        result=np.ascontiguousarray(feed['msa_act'][inverse],dtype=m.dtype),np.ascontiguousarray(feed['pair_act'],dtype=z.dtype)
+        msa = feed['msa_act'] if dense else feed['msa_act'][inverse]
+        result = (np.ascontiguousarray(msa, dtype=m.dtype),
+                  np.ascontiguousarray(feed['pair_act'], dtype=z.dtype))
         if getattr(self,'capture',False):self.last_arrays=result
         return result
       except Exception as exc:

@@ -161,9 +161,16 @@ class ShapeStackCache:
             all((path, i) in self.runtime._msa_opm_weights and
                 (path, i) in self.runtime._pair_weights for i in range(layers)))
 
-  def __call__(self, path, m, mask, z, pmask, original_entry=None):
+  def _retire(self, key, event):
+    stack = self.entries.pop(key)
+    self.retired.append(dict(key=key, report=stack.report()))
+    stack.close()
+    self.events.append(dict(event=event, key=key))
+
+  def __call__(self, path, m, mask, z, pmask, original_entry=None, owned_entry=False):
     from alphafold.model.macos_coreml_surgical import execution_plan, gpu_stack_fallback
     with self.lock:
+      key = None
       try:
         kept, _ = execution_plan(m, mask, z, pmask,
             compact=getattr(self.runtime, 'compact_main_msa', False))
@@ -174,10 +181,7 @@ class ShapeStackCache:
           # Release before loading another specialization, bounding peak live
           # models even during a cache miss. Compilation failure remains safe.
           if len(self.entries) >= self.limit:
-            oldkey, old = self.entries.popitem(last=False)
-            self.retired.append(dict(key=oldkey,report=old.report()))
-            old.close()
-            self.events.append(dict(event='evict', key=oldkey))
+            self._retire(next(iter(self.entries)), 'evict')
           emit = getattr(self.runtime, '_emit_progress', None)
           if emit is not None:
             emit('main_specialization_start', shape=list(shape), key=key)
@@ -189,11 +193,12 @@ class ShapeStackCache:
           self.events.append(dict(event='hit', key=key, shape=shape))
         stack = self.entries[key]
         self.entries.move_to_end(key)
-        result = stack(path, m, mask, z, pmask, original_entry=original_entry)
+        entry_options = {'owned_entry': True} if owned_entry else {}
+        result = stack(path, m, mask, z, pmask, original_entry=original_entry,
+                       **entry_options)
         if stack.fallbacks:
           self.fallbacks.append(dict(key=key, reason=stack.fallbacks[-1]))
-          self.retired.append(dict(key=key,report=stack.report()))
-          self.entries.pop(key).close()
+          self._retire(key, 'fallback_evict')
         else:
           self.calls += 1
           self.executed_layers += self.layers
@@ -212,13 +217,15 @@ class ShapeStackCache:
           raise failure from exc
         self.fallbacks.append(dict(reason=repr(exc)))
         return gpu_stack_fallback(self, path, m, mask, z, pmask, original_entry)
+      finally:
+        if (getattr(self.runtime, 'release_main_stack_after_call', False)
+            and key in self.entries):
+          self._retire(key, 'pass_release')
 
   def close(self):
     with self.lock:
-      for stack in self.entries.values():
-        self.retired.append(dict(report=stack.report()))
-        stack.close()
-      self.entries.clear()
+      for key in tuple(self.entries):
+        self._retire(key, 'close')
 
   def report(self):
     reports=[entry['report'] for entry in self.retired]+[stack.report() for stack in self.entries.values()]

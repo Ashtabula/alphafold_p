@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Managed benchmark process: one fresh child per target, cold + warm predictions."""
 import argparse
+from collections import Counter
+from copy import deepcopy
 import csv
 import gc
 import hashlib
@@ -18,7 +20,7 @@ import time
 import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.benchmark_assets import ROOT, TARGETS, WEIGHTS_SHA256, STOCK_SHA256, digest, save, find_builds, select_dependency, stage_weights, prepare_target
-from scripts.benchmark_progress import Pulse, runtime_counts, backend_plan, compare_pair
+from scripts.benchmark_progress import HEARTBEAT_ENV, Pulse, runtime_counts, backend_plan, compare_pair
 
 MODEL = 'model_3_ptm'
 
@@ -47,31 +49,44 @@ def runtime_snapshot(runner):
     rt = runner._coreml_runtime
     if rt is None: return {}
     stack = rt.surgical_main_stack
+    main = dict(stack.report()) if stack is not None else None
+    if main is not None:
+        for key in ('native_timings', 'cache_events', 'retired_specializations', 'fallbacks'):
+            if key in main:
+                main[key] = list(main[key])
     return {
+        'runtime_id': id(rt),
+        'stack_id': id(stack) if stack is not None else None,
+        'preparation_generation': rt.preparation_generation,
         'fallback_counts': dict(rt.fallback_counts),
         'call_counts': dict(rt.call_counts),
         'compaction_counts': dict(getattr(rt, 'compaction_counts', {})),
         'stage_timings': dict(getattr(rt, 'stage_timings', {})),
-        'compile_stats': rt.compile_stats,
-        'compute_plans': rt.compute_plans,
-        'main': stack.report() if stack else None,
+        'compile_stats': deepcopy(rt.compile_stats),
+        'compute_plans': dict(rt.compute_plans),
+        'main': main,
     }
 
 
 def host_telemetry(scratch_path):
+    scratch = Path(scratch_path).resolve()
+    mount = next((path for path in (scratch, *scratch.parents) if path.is_mount()), Path('/'))
     info = {
         'timestamp_unix_s': time.time(),
         'tmp_paths': {k: os.environ.get(k) for k in ('TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME')},
         'scratch_path': str(scratch_path),
+        'scratch_mount': str(mount),
         'disk_free_bytes': {},
         'apple_managed_writes_note': 'Apple/CoreML/Metal/MPSGraph internal caches cannot all be redirected via TMPDIR.',
     }
-    for label, p in [('root', Path('/')), ('scratch', Path(scratch_path))]:
+    for label, p in [('root', Path('/')), ('scratch', scratch), ('scratch_mount', mount)]:
         try:
             info['disk_free_bytes'][label] = int(shutil.disk_usage(p).free)
         except OSError as exc:
             info['disk_free_bytes'][label] = f'UNAVAILABLE: {exc!r}'
     if sys.platform == 'darwin':
+        rss_kb = command(['ps', '-o', 'rss=', '-p', str(os.getpid())])
+        info['live_process_rss_bytes'] = int(rss_kb) * 1024 if rss_kb and rss_kb.isdigit() else None
         info['vm_swapusage'] = command(['sysctl', '-n', 'vm.swapusage']) or 'UNAVAILABLE'
         thermal = command(['sysctl', '-n', 'machdep.xcpm.cpu_thermal_level'])
         info['thermal_level'] = thermal if thermal and 'unknown oid' not in thermal.lower() else 'UNAVAILABLE'
@@ -90,10 +105,113 @@ def host_telemetry(scratch_path):
     return info
 
 
-def _delta_timings(before, after):
-    keys = sorted(set(before) | set(after))
-    return {k: round(float(after.get(k, 0.0)) - float(before.get(k, 0.0)), 6)
-            for k in keys if isinstance(after.get(k, 0.0), (int, float)) and isinstance(before.get(k, 0.0), (int, float))}
+_RUNTIME_COUNTERS = ('fallback_counts', 'call_counts', 'compaction_counts', 'stage_timings')
+_MAIN_COUNTERS = ('calls', 'executed_layers', 'backing_matches_total')
+_MAIN_EVENTS = ('retired_specializations', 'cache_events', 'fallbacks', 'native_timings')
+
+
+def prediction_runtime(before, after):
+    """Account for runtime-lifetime counters and preparation-owned Main stacks."""
+    if not after:
+        return {}
+    if before.get('runtime_id') != after.get('runtime_id'):
+        before = {}
+    same_preparation = (before.get('preparation_generation') ==
+                        after.get('preparation_generation'))
+    stats = after.get('compile_stats', {})
+    observation = {
+        **{name: after.get(name) for name in
+           ('runtime_id', 'stack_id', 'preparation_generation', 'compute_plans')},
+        'compile_stats': stats,
+        'failed_subgraphs': list(stats.get('failed_subgraphs', [])),
+        'prepared': not same_preparation,
+        'main': None,
+    }
+    for name in _RUNTIME_COUNTERS:
+        previous = before.get(name, {})
+        observation[name] = {key: value - previous.get(key, 0)
+                             for key, value in after.get(name, {}).items()}
+
+    main = after.get('main')
+    if main is not None:
+        previous = ((before.get('main') or {}) if same_preparation and
+                    before.get('stack_id') == after.get('stack_id') else {})
+        delta = dict(main)
+        for name in _MAIN_COUNTERS:
+            delta[name] = main.get(name, 0) - previous.get(name, 0)
+        for name in _MAIN_EVENTS:
+            if name != 'native_timings':
+                delta[name] = main.get(name, [])[len(previous.get(name, [])):]
+                continue
+            # The LRU groups samples by specialization, so existing samples
+            # can move in the list when a specialization is reused or retired.
+            earlier = Counter(id(sample) for sample in previous.get(name, []))
+            delta[name] = []
+            for sample in main.get(name, []):
+                identity = id(sample)
+                if earlier[identity]:
+                    earlier[identity] -= 1
+                else:
+                    delta[name].append(sample)
+        observation['main'] = delta
+    return observation
+
+
+def accumulate_runtime(total, observation):
+    """Retain measured work and preparation failures across predictions."""
+    if not observation:
+        return
+    for name in ('runtime_id', 'stack_id', 'preparation_generation', 'compute_plans'):
+        total[name] = observation[name]
+    for name in _RUNTIME_COUNTERS:
+        counters = total.setdefault(name, {})
+        for key, delta in observation[name].items():
+            counters[key] = counters.get(key, 0) + delta
+
+    total['compile_stats'] = dict(observation['compile_stats'])
+    generations = total.setdefault('preparation_generations', [])
+    generation = (observation['runtime_id'], observation['preparation_generation'])
+    if generation[1] and (not generations or generation != (
+            generations[-1]['runtime_id'], generations[-1]['generation'])):
+        generations.append(dict(runtime_id=generation[0], generation=generation[1]))
+    if generation[1]:
+        generations[-1].update(compile_stats=observation['compile_stats'],
+                               compute_plans=observation['compute_plans'])
+    failures = list(dict.fromkeys(
+        failure for item in generations for failure in item['compile_stats'].get('failed_subgraphs', [])))
+    total['failed_subgraphs'] = failures
+    total['compile_stats']['failed_subgraphs'] = failures
+
+    main = observation['main']
+    total.setdefault('main', None)
+    if main is not None:
+        previous = total.get('main') or {}
+        aggregate = dict(main)
+        for name in _MAIN_COUNTERS:
+            aggregate[name] = previous.get(name, 0) + main[name]
+        for name in _MAIN_EVENTS:
+            aggregate[name] = previous.get(name, []) + main[name]
+        aggregate['native_loop'] = main.get('native_loop', False) and previous.get('native_loop', True)
+        total['main'] = aggregate
+
+
+def route_mismatch(runtime, predictions, use_ane, prediction_count):
+    main = runtime.get('main') or {}
+    fallback = (any(runtime.get('fallback_counts', {}).values()) or
+                bool(main.get('fallbacks')) or bool(runtime.get('failed_subgraphs')))
+    if not use_ane:
+        return fallback, None
+    specs = list(main.get('specializations', {}).values())
+    specs.extend(item['report'] for item in main.get('retired_specializations', []))
+    placement = [model.get('rank1_7_of_7_ne_preference', False)
+                 for spec in specs for model in (spec.get('preparation') or {}).get('models', [])
+                 if model.get('stage') == 'msa']
+    static_ne = bool(placement) and all(placement)
+    mismatch = (fallback or not static_ne or not main.get('native_loop') or
+                main.get('executed_layers') != 192 * prediction_count or
+                len(predictions) != prediction_count or
+                any(p['native_calls'] != 4 or p['executed_layers'] != 192 for p in predictions))
+    return mismatch, static_ne
 
 
 def _aggregate_native_stages(timings_slice):
@@ -117,6 +235,7 @@ def worker(job_path):
     job = json.loads(Path(job_path).read_text()); out = Path(job['out']); result_path = out/'worker.json'; progress_path = out/'stage_progress.jsonl'
     report = {'status': 'RUNNING', 'backend_requested': job['backend'], 'model': MODEL, 'seed': 42, 'recycles': 3, 'passes': 4, 'subbatch': job['subbatch'], 'templates': False, 'relaxation': False, 'configured_main_msa': 512, 'configured_extra_msa': 5120, 'energy_j': None, 'actual_ane_utilization': 'UNMEASURED', 'native_internal_fallback': 'UNMEASURED', 'warm_samples_s': [], 'hardware': {'platform': platform.platform(), 'machine': platform.machine(), 'cpu': command(['sysctl','-n','machdep.cpu.brand_string']) if sys.platform == 'darwin' else platform.processor()}, 'input': job['input'], 'weights_sha256': WEIGHTS_SHA256, 'telemetry_start': host_telemetry(job['scratch'])}
     runner = None; monitor = None; stop = threading.Event(); vram = []; stage = 'initialization'; code = 1
+    before = None
     start = time.perf_counter()
     def record_progress(event, **fields):
         entry = {'t_s': round(time.perf_counter() - start, 4), 'stage': stage, 'event': event, 'rss_bytes': rss_bytes(), **fields}
@@ -196,13 +315,19 @@ def worker(job_path):
             replay_dir = out/'replay_bundle'; export_input(replay_dir, features, runner.config, report, ROOT)
             report['replay_bundle'] = 'replay_bundle'; report['replay_input_export_s'] = time.perf_counter()-t
         save(result_path, report)
-        stage = 'prediction'; prediction_records = []; previous_calls = 0; prev_timings = {}; prev_native_len = 0
+        stage = 'prediction'
+        prediction_records = report['predictions'] = []
+        runtime_total = report['runtime'] = {}
         for i in range(job['warm_runs']+1):
             phase = 'cold' if i == 0 else 'warm'
             print(f"{job['input']['target']}: {'cold (compile included)' if i == 0 else 'warm '+str(i)}", flush=True)
             record_progress('predict_start', pass_index=i, phase=phase, telemetry=host_telemetry(job['scratch']))
             progress.set_stage('cold' if i == 0 else f'warm {i}/{job["warm_runs"]}', prediction=True)
+            before = runtime_snapshot(runner)
             t = time.perf_counter(); pred = runner.predict(features, random_seed=42); elapsed = time.perf_counter()-t
+            observation = prediction_runtime(before, runtime_snapshot(runner))
+            accumulate_runtime(runtime_total, observation)
+            before = None
             progress.set_stage('saving prediction')
             print(f"{job['input']['target']} / {job['backend']} prediction {i}: {elapsed:.3f} s", flush=True)
             # RunModel.predict synchronizes all JAX output leaves before returning.
@@ -210,27 +335,32 @@ def worker(job_path):
             else: report['warm_samples_s'].append(elapsed)
             plddt = np.asarray(pred['plddt']); ptm = float(pred['ptm']); xyz = np.asarray(pred['structure_module']['final_atom_positions'])
             if not (np.isfinite(plddt).all() and np.isfinite(ptm) and np.isfinite(xyz).all() and len(plddt) == job['input']['length']): raise FloatingPointError('Nonfinite or incomplete prediction')
-            snap = runtime_snapshot(runner); main = snap.get('main') or {}; calls = int(main.get('calls', 0))
-            cur_timings = snap.get('stage_timings') or {}
-            dt = _delta_timings(prev_timings, cur_timings); prev_timings = dict(cur_timings)
-            native_all = main.get('native_timings') or []
-            native_slice = native_all[prev_native_len:]; prev_native_len = len(native_all)
-            native_agg = _aggregate_native_stages(native_slice)
+            main = observation.get('main') or {}
+            dt = observation.get('stage_timings', {})
+            native_agg = _aggregate_native_stages(main.get('native_timings', []))
             main_s = native_agg['native_wall_s'] if use_ane and native_agg['calls'] > 0 else round(dt.get('main_gpu_msa_opm_s', 0.0) + dt.get('main_gpu_pair_s', 0.0) + dt.get('main_gpu_copy_s', 0.0), 6)
             extra_s = round(dt.get('extra_block_total_s', 0.0), 6)
-            prep_s = float(getattr(runner, 'last_coreml_prepare_s', 0.0) or 0.0) if i == 0 else 0.0
-            unattributed_residual_s = round(elapsed - main_s - extra_s - prep_s, 6)
+            prep_s = getattr(runner, 'last_coreml_prepare_s', None)
+            unattributed_residual_s = round(elapsed - main_s - extra_s - (prep_s or 0.0), 6)
             events = [e for e in main.get('cache_events', []) if 'shape' in e]; k = sorted({int(e['shape'][0]) for e in events}) if use_ane else [report['main_msa_depth']]
             prediction_records.append({
-                'phase': phase, 'seconds': elapsed, 'native_calls': calls-previous_calls,
-                'coreml_prepare_s': getattr(runner,'last_coreml_prepare_s',None),
+                'phase': phase, 'seconds': elapsed, 'native_calls': main.get('calls', 0),
+                'executed_layers': main.get('executed_layers', 0),
+                'extra_calls': sum(count for tag, count in observation.get('call_counts', {}).items()
+                                   if tag.endswith('/fused_extra_block')),
+                'preparation_generation': observation.get('preparation_generation'),
+                'coreml_prepare_s': prep_s,
+                'coreml_prepare_compile_s': (observation['compile_stats'].get('compile_seconds')
+                                             if observation.get('prepared') else None),
+                'failed_subgraphs': observation.get('failed_subgraphs', []),
                 'main_s': main_s, 'extra_s': extra_s,
                 'unattributed_residual_s': unattributed_residual_s,
                 'native_stages': native_agg if native_agg['calls'] else None,
                 'stage_timings_delta': dt,
                 'mean_plddt': float(plddt.mean()), 'ptm': ptm, 'effective_main_msa_depths': k,
-            }); previous_calls = calls
-            report['predictions'] = prediction_records; report['runtime'] = snap; report['mean_plddt'] = float(plddt.mean()); report['ptm'] = ptm; report['effective_main_msa_depths'] = k
+            })
+            report['mean_plddt'] = float(plddt.mean()); report['ptm'] = ptm
+            report['effective_main_msa_depths'] = sorted(set(report.get('effective_main_msa_depths', [])) | set(k))
             if i == 0:
                 prot = protein.from_prediction(features, pred, b_factors=np.repeat(plddt[:, None], residue_constants.atom_type_num, axis=-1))
                 (out/'unrelaxed.pdb').write_text(protein.to_pdb(prot)); del prot
@@ -248,19 +378,22 @@ def worker(job_path):
         report['cold_minus_warm_s'] = report['cold_prediction_and_compile_s']-report['warm_prediction_s']
         report['compilation_time_s'] = None  # Cold-minus-warm includes preparation and other first-use effects, not exact compilation.
         report['coreml_prepare_s'] = prediction_records[0]['coreml_prepare_s']
-        snap = report['runtime']; main = snap.get('main') or {}; fallback = any(int(v) for v in snap.get('fallback_counts', {}).values()) or bool(main.get('fallbacks'))
+        fallback, static_ne = route_mismatch(runtime_total, prediction_records, use_ane,
+                                             job['warm_runs'] + 1)
         if use_ane:
-            specs = list(main.get('specializations', {}).values()) + [x['report'] for x in main.get('retired_specializations', [])]
-            placement = [m.get('rank1_7_of_7_ne_preference', False) for s in specs for m in (s.get('preparation') or {}).get('models', []) if m.get('stage') == 'msa']
-            report['static_ne_7_of_7'] = bool(placement) and all(placement)
-            fallback = fallback or not report['static_ne_7_of_7'] or not main.get('native_loop') or main.get('executed_layers') != 192*(job['warm_runs']+1) or any(p['native_calls'] != 4 for p in prediction_records)
+            report['static_ne_7_of_7'] = static_ne
+            if job['input']['target'] == 'GFP':
+                fallback = fallback or any(p['extra_calls'] <= 0 or p['extra_s'] <= 0 for p in prediction_records)
         stage = 'close'; progress.set_stage(stage); runner.close(); runner = None
         report['status'] = 'ROUTE_MISMATCH' if fallback else 'PASS'; code = 1 if fallback else 0
     except Exception as exc:
         traceback.print_exc(); report.update(status='FAIL', error=repr(exc), failed_stage=stage)
-        if runner is not None:
-            try: report['runtime'] = runtime_snapshot(runner)
-            except Exception: pass
+        if runner is not None and before is not None:
+            try:
+                observation = prediction_runtime(before, runtime_snapshot(runner))
+                accumulate_runtime(report['runtime'], observation)
+            except Exception:
+                traceback.print_exc()
         # Only explicit resource/numerical failure is classified; OS signals remain untouched in supervisor.
         if isinstance(exc, FloatingPointError): code = 65; report['status'] = 'NUMERICAL_RANGE_ERROR'
         elif isinstance(exc, MemoryError) or any(s in str(exc).lower() for s in ('out of memory','failed to allocate','cannot allocate memory','insufficient memory','std::bad_alloc','resource_exhausted')):
@@ -272,6 +405,7 @@ def worker(job_path):
             except Exception as exc: report['close_error'] = repr(exc); code = code or 1
         stop.set()
         if monitor: monitor.join(timeout=11)
+        report['telemetry_end'] = host_telemetry(job['scratch'])
         report.update(exit_code=code, peak_process_rss_bytes=rss_bytes(), peak_gpu_vram_sampled_bytes=max(vram) if vram else None, gpu_vram_sampling_s=1 if vram else None, worker_wall_s=time.perf_counter()-start)
         save(result_path, report)
     return code
@@ -285,6 +419,7 @@ def run_one(job, python):
     scratch = Path(job.get('scratch',out/'scratch'))
     scratch.mkdir(parents=True,exist_ok=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('LOOP_') and k != 'PYTHONPATH'}
+    env.update((key, os.environ[key]) for key in HEARTBEAT_ENV if key in os.environ)
     env.update(PYTHONDONTWRITEBYTECODE='1', JAX_ENABLE_COMPILATION_CACHE='false', JAX_PLATFORMS='cpu' if sys.platform=='darwin' else 'cuda', XLA_PYTHON_CLIENT_PREALLOCATE='false')
     env.pop('JAX_COMPILATION_CACHE_DIR', None)
     if sys.platform != 'darwin': env['CUDA_VISIBLE_DEVICES'] = job['cuda_device']

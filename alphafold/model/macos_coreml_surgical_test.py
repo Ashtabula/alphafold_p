@@ -41,10 +41,9 @@ def test_surgical_haiku(stage,half,device):
     feed=dict(msa_act=np.array(mi,dtype=dtype,copy=True),pair_act=np.array(zi,dtype=dtype,copy=True),
         msa_mask=ma.copy(),pair_mask=pm.copy(),**mw,**pw)
     out=model.predict({k:v for k,v in feed.items() if k in names})['out']
-    # The retained stock Python bridge promotes fp16 output; the explicit
-    # task-local bridge must preserve it. Check graph and host contracts.
-    from pathlib import Path
-    native='parity-c5-fp16-bridge' in str(Path(ct.__file__))
+    # Verified native bridges preserve fp16 output. Stock promotes it to fp32.
+    from alphafold.model.macos_coreml_stack_builder import native_fp16_available, native_main_available
+    native = native_main_available(ct) or native_fp16_available(ct)
     assert out.dtype==(dtype if native else np.float32)
     np.testing.assert_allclose(out,ref,rtol=.02 if low_precision else .001,atol=.025 if low_precision else .001)
 

@@ -1,6 +1,7 @@
 """Stdlib integrity contracts; native behavior is checked by real smoke probes."""
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import tarfile
@@ -15,7 +16,8 @@ from scripts import install_macos_bridge as installer
 
 class RecipeTest(unittest.TestCase):
     def setUp(self):
-        self.temporary_root = Path(__file__).resolve().parents[1]/'.loop/runtime/bridge-tests'
+        default = Path(__file__).resolve().parents[1]/'.loop/runtime'
+        self.temporary_root = Path(os.environ.get('LOOP_BUILD_ROOT', default))/'bridge-tests'
         self.temporary_root.mkdir(parents=True, exist_ok=True)
 
     def test_retained_recipe_bytes_and_no_historical_paths(self):

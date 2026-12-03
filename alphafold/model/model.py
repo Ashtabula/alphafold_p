@@ -242,6 +242,7 @@ class RunModel:
         'Running predict with shape(feat) = %s',
         tree.map(lambda x: x.shape, feat),
     )
+    self.last_coreml_prepare_s = None
     if (
         self._coreml_runtime is not None
         and self._apply_coreml is not None
@@ -294,17 +295,19 @@ class RunModel:
           use_extra_compaction = (
               not ec.outer_product_mean.first and
               extra_msa_padding_possible(feat.get('extra_msa_mask')))
-          self._coreml_runtime.prepare(
-              self.params,
-              num_res=num_res,
-              num_seq=num_seq,
-              num_extra_seq=num_extra_seq,
-              num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
-              templates_enabled=bool(evo_cfg.template.enabled),
-              expected_main_seq=expected_main_seq,
-              compact_extra_msa=use_extra_compaction,
-          )
-          self.last_coreml_prepare_s = time.perf_counter() - preparation_start
+          try:
+            self._coreml_runtime.prepare(
+                self.params,
+                num_res=num_res,
+                num_seq=num_seq,
+                num_extra_seq=num_extra_seq,
+                num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
+                templates_enabled=bool(evo_cfg.template.enabled),
+                expected_main_seq=expected_main_seq,
+                compact_extra_msa=use_extra_compaction,
+            )
+          finally:
+            self.last_coreml_prepare_s = time.perf_counter() - preparation_start
         generation = self._coreml_runtime.preparation_generation
         # Dispatch availability is selected while tracing. Include preparation
         # generation in the static JIT key instead of destroying executables

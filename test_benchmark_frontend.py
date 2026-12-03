@@ -93,6 +93,74 @@ class FrontendTests(unittest.TestCase):
             with (p/'benchmark.csv').open() as f: rows=list(csv.DictReader(f))
             self.assertEqual(rows[0]['msa_sha256'],'a'); self.assertEqual(rows[1]['exit_code'],'75')
 
+    def test_prediction_accounting_across_stack_and_runtime_replacements(self):
+        def stack():
+            return dict(calls=0, executed_layers=0, native_loop=True,
+                        cache_events=[], retired_specializations=[], native_timings=[],
+                        fallbacks=[])
+
+        def runtime(generation=1, failed=False):
+            current = stack()
+            return SimpleNamespace(
+                preparation_generation=generation, surgical_main_stack=SimpleNamespace(report=lambda: current),
+                fallback_counts={}, call_counts={}, stage_timings={}, compute_plans={},
+                compile_stats={'failed_subgraphs': ['Extra preparation failed'] if failed else []}), current
+
+        rt, current = runtime(0)
+        runner = SimpleNamespace(_coreml_runtime=rt)
+        total, predictions = {}, []
+        for i in range(4):
+            before = run.runtime_snapshot(runner)
+            if i in (0, 2):
+                current = stack()
+                rt.surgical_main_stack = SimpleNamespace(report=lambda: current)
+                rt.preparation_generation += 1
+            if i == 3:
+                rt, current = runtime()
+                runner._coreml_runtime = rt
+            rt.call_counts['path/fused_extra_block'] = rt.call_counts.get('path/fused_extra_block', 0) + 16
+            rt.stage_timings['extra_block_total_s'] = rt.stage_timings.get('extra_block_total_s', 0) + 2
+            current['calls'] += 4
+            current['executed_layers'] += 192
+            for _ in range(4):
+                current['native_timings'].append({'native_wall_s': 0.25})
+                current['cache_events'].append({'event': 'pass_release'})
+                current['retired_specializations'].append({'report': {'preparation': {'models': [
+                    {'stage': 'msa', 'rank1_7_of_7_ne_preference': True}]}}})
+            observation = run.prediction_runtime(before, run.runtime_snapshot(runner))
+            self.assertEqual(observation['call_counts']['path/fused_extra_block'], 16)
+            self.assertEqual(observation['stage_timings']['extra_block_total_s'], 2)
+            main = observation['main']
+            self.assertEqual(main['calls'], 4)
+            self.assertEqual(main['executed_layers'], 192)
+            self.assertEqual(run._aggregate_native_stages(main['native_timings'])['native_wall_s'], 1)
+            run.accumulate_runtime(total, observation)
+            predictions.append(dict(native_calls=main['calls'], executed_layers=main['executed_layers']))
+
+        self.assertEqual(total['main']['calls'], 16)
+        self.assertEqual(total['main']['executed_layers'], 768)
+        self.assertEqual(len(total['main']['retired_specializations']), 16)
+        self.assertEqual(len(total['main']['cache_events']), 16)
+        self.assertEqual(len(total['main']['native_timings']), 16)
+        self.assertEqual(total['stage_timings']['extra_block_total_s'], 8)
+        self.assertEqual([entry['generation'] for entry in total['preparation_generations']], [1, 2, 1])
+        self.assertEqual(run.route_mismatch(total, predictions, True, 4), (False, True))
+        self.assertEqual(run.route_mismatch(total, predictions[:3], True, 4), (True, True))
+        before = run.runtime_snapshot(runner)
+        runner._coreml_runtime, _ = runtime(failed=True)
+        run.accumulate_runtime(total, run.prediction_runtime(before, run.runtime_snapshot(runner)))
+        before = run.runtime_snapshot(runner)
+        runner._coreml_runtime, _ = runtime()
+        run.accumulate_runtime(total, run.prediction_runtime(before, run.runtime_snapshot(runner)))
+        self.assertEqual(total['compile_stats']['failed_subgraphs'], ['Extra preparation failed'])
+        self.assertTrue(run.route_mismatch(total, predictions, False, 4)[0])
+
+    def test_native_timing_delta_with_lru_reordering(self):
+        a, b, c = ({'native_wall_s': t} for t in (1, 2, 3))
+        before = {'main': {'native_timings': [a, b]}}
+        after = {'main': {'native_timings': [b, c, a]}}
+        self.assertEqual(run.prediction_runtime(before, after)['main']['native_timings'], [c])
+
     def test_selected_verified_weight_member_and_tampering(self):
         # Small controlled archive tests extraction, not official download success.
         with tempfile.TemporaryDirectory() as d:
@@ -165,8 +233,8 @@ class FrontendTests(unittest.TestCase):
             # No pre-existing installation marker: ordinary run must provision.
             (candidate/'scripts/managed_install.py').write_text(
                 'import contextlib, os, sys\n'
-                'def ensure(*args,**kwargs): return sys.executable\n'
-                'def host_key(): return "Darwin-arm64"\n'
+                'def ensure(root, device, **kwargs): print("provision", device); return sys.executable\n'
+                'def host_key(): return os.getenv("FIXTURE_PLATFORM", "Darwin-arm64")\n'
                 '@contextlib.contextmanager\n'
                 'def installation_lock(root):\n'
                 '    with (root/"run.py").open("rb") as f: yield f.fileno()\n'
@@ -178,6 +246,29 @@ class FrontendTests(unittest.TestCase):
                 result=subprocess.run([sys.executable,str(candidate/'run.py'),'--device','gpu'],capture_output=True,timeout=10)
                 self.assertEqual(result.returncode,143 if code=='signal' else code)
                 self.assertIn(b'child stdout',result.stdout); self.assertIn(b'child stderr',result.stderr)
+            (candidate/'scripts/benchmark_runner.py').write_text(
+                'import sys\nprint("dispatch", *sys.argv[1:])\n')
+            for args, platform, forwarded, provisioned in [
+                (['--device','npu','--target','gfp','--warm-runs','1'], 'Darwin-arm64',
+                 '--device npu --target gfp --warm-runs 1', 'npu'),
+                ([], 'Darwin-arm64', '--device both', 'npu'),
+                ([], 'Linux-x86_64', '--device gpu', 'gpu'),
+            ]:
+                with self.subTest(args=args, platform=platform):
+                    result = subprocess.run(
+                        [sys.executable, 'run.py', *args], cwd=candidate,
+                        env={**os.environ, 'FIXTURE_PLATFORM': platform},
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([line for line in result.stdout.splitlines() if line.startswith('dispatch ')],
+                                     [f'dispatch {forwarded}'])
+                    self.assertIn(f'provision {provisioned}', result.stdout)
+            result = subprocess.run([sys.executable, 'run.py', '--help'], cwd=candidate,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('python3 run.py --device npu --target gfp --warm-runs 1', result.stdout)
+            self.assertIn('gfp|500|1000|1500|2000|all', result.stdout)
+            self.assertNotIn('dispatch ', result.stdout)
 
     def test_native_progress_is_forwarded_before_exit(self):
         from scripts.direct_process import supervise
@@ -324,10 +415,17 @@ class FrontendTests(unittest.TestCase):
 
         class FakeRuntime:
             progress_hook = None
-            def snapshot(self):
-                return {'fallback_counts': {}, 'stage_timings': {}}
+            surgical_main_stack = None
+            preparation_generation = 0
+            def __init__(self):
+                self.fallback_counts = {}
+                self.call_counts = {}
+                self.compile_stats = {}
+                self.compute_plans = {}
+                self.stage_timings = {}
 
         class FakeRunModel:
+            fail_preparation = False
             def __init__(self, cfg, params, **kwargs):
                 self.config = cfg
                 self._coreml_runtime = FakeRuntime()
@@ -339,6 +437,12 @@ class FrontendTests(unittest.TestCase):
             def predict(self, feat, random_seed=42):
                 events.append(f'predict_{self._predict_idx}')
                 self._predict_idx += 1
+                start = time.perf_counter()
+                self._coreml_runtime.preparation_generation = 1
+                time.sleep(0.001)
+                self.last_coreml_prepare_s = time.perf_counter() - start
+                if self.fail_preparation:
+                    self._coreml_runtime.compile_stats['failed_subgraphs'] = ['Extra preparation failed']
                 return pred_template
             def close(self):
                 pass
@@ -359,7 +463,7 @@ class FrontendTests(unittest.TestCase):
                 'backend': 'gpu',
                 'warm_runs': 1,
                 'subbatch': 16,
-                'dependency_build': str(Path(sys.prefix).resolve().parent / 'bridge'),
+                'dependency_build': str(base / 'bridge'),
                 'input': {
                     'target': 'SYN5',
                     'length': n_res,
@@ -372,17 +476,27 @@ class FrontendTests(unittest.TestCase):
             job_path = out / 'job.json'
             job_path.write_text(json.dumps(job))
             ct_pkg_dir = Path(ct.__file__).resolve().parent
-            with patch.object(bridge_act, 'verify_install', return_value=ct_pkg_dir), \
+            with patch.object(run.sys, 'prefix', str(base / 'env')), \
+                 patch.object(bridge_act, 'verify_install', return_value=ct_pkg_dir), \
                  patch.object(af_pipeline, 'DataPipeline', FakeDataPipeline), \
                  patch.object(af_data, 'get_model_haiku_params', return_value={}), \
                  patch.object(af_model, 'RunModel', FakeRunModel), \
-                 patch.object(run, 'runtime_snapshot', return_value={'fallback_counts': {}, 'stage_timings': {}}), \
                  patch.object(replay, 'export_input', side_effect=spy_export_input), \
                  patch.object(replay, 'export_prediction', side_effect=spy_export_prediction):
                 code = run.worker(job_path)
+                failed_out = base / 'failed'
+                failed_out.mkdir()
+                failed_job_path = failed_out / 'job.json'
+                failed_job_path.write_text(json.dumps({**job, 'out': str(failed_out), 'warm_runs': 2}))
+                FakeRunModel.fail_preparation = True
+                self.assertEqual(run.worker(failed_job_path), 1)
+                failed = json.loads((failed_out / 'worker.json').read_text())
+                self.assertEqual(failed['status'], 'ROUTE_MISMATCH')
+                self.assertEqual(failed['runtime']['failed_subgraphs'], ['Extra preparation failed'])
+                self.assertEqual(len(failed['predictions']), 3)
             self.assertEqual(code, 0)
             self.assertEqual(
-                events,
+                events[:6],
                 ['process_features', 'export_input', 'predict_0', 'export_prediction_cold', 'predict_1', 'export_prediction_warm'],
             )
             worker_report = json.loads((out / 'worker.json').read_text())
@@ -395,6 +509,10 @@ class FrontendTests(unittest.TestCase):
             self.assertGreaterEqual(worker_report['replay_prediction_export_s'][1], 0.04)
             self.assertLess(worker_report['cold_prediction_and_compile_s'], 0.03)
             self.assertLess(worker_report['warm_samples_s'][0], 0.03)
+            for prediction in worker_report['predictions']:
+                self.assertGreater(prediction['coreml_prepare_s'], 0.0)
+                self.assertAlmostEqual(prediction['seconds'] - prediction['coreml_prepare_s'],
+                                       prediction['unattributed_residual_s'], places=6)
             bundle = out / 'replay_bundle'
             manifest = replay.read_json(bundle / 'manifest.json')
             for name in ('processed_features.npz', 'model_config.json', 'prediction_cold.npz', 'prediction_warm.npz'):
