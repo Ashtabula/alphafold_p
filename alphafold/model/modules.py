@@ -2225,14 +2225,33 @@ class EmbeddingsAndEvoformer(hk.Module):
     if gc.use_remat:
       extra_msa_stack_fn = hk.remat(extra_msa_stack_fn)
 
-    extra_msa_stack = layer_stack.layer_stack(c.extra_msa_stack_num_block)(
-        extra_msa_stack_fn
-    )
-    extra_msa_output, safe_key = extra_msa_stack(
-        (extra_msa_stack_input, safe_key)
-    )
+    extra_runtime = _get_active_coreml_runtime()
+    extra_path = extra_msa_stack_iteration.module_name
+    extra_depth = c.extra_msa_stack_num_block
+    has_compact_stack = getattr(extra_runtime, 'has_compact_extra_msa_stack', None)
+    if (has_compact_stack is not None and not is_training and not hk.running_init()
+        and not c.evoformer.outer_product_mean.first
+        and has_compact_stack(extra_path, extra_msa_activations.shape,
+                              pair_activations.shape, extra_depth)):
+      def _extra_stack_callback(m, mm, z, zm):
+        if extra_runtime.last_runtime_error is None:
+          try:
+            m, mm, z, zm = map(np.asarray, (m, mm, z, zm))
+            return extra_runtime.run_compact_extra_msa_stack(extra_path, extra_depth, m, mm, z, zm)
+          except Exception as exc:  # pylint: disable=broad-except
+            extra_runtime.last_runtime_error = exc
+        return np.zeros(z.shape, dtype=z.dtype)
 
-    pair_activations = extra_msa_output['pair']
+      pair_activations = jax.pure_callback(
+          _extra_stack_callback,
+          jax.ShapeDtypeStruct(pair_activations.shape, pair_activations.dtype),
+          extra_msa_activations, batch['extra_msa_mask'], pair_activations, mask_2d)
+      for _ in range(extra_depth):
+        safe_key, _ = safe_key.split()
+    else:
+      extra_msa_stack = layer_stack.layer_stack(extra_depth)(extra_msa_stack_fn)
+      extra_msa_output, safe_key = extra_msa_stack((extra_msa_stack_input, safe_key))
+      pair_activations = extra_msa_output['pair']
 
     evoformer_input = {
         'msa': msa_activations,

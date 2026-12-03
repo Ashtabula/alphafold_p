@@ -290,6 +290,10 @@ class RunModel:
               tri_end=int(ec.triangle_attention_ending_node.num_head))
           self._coreml_runtime.main_stack_architecture_unsupported=(
               'outer_product_mean.first' if ec.outer_product_mean.first else None)
+          from alphafold.model.msa_compaction import extra_msa_padding_possible
+          use_extra_compaction = (
+              not ec.outer_product_mean.first and
+              extra_msa_padding_possible(feat.get('extra_msa_mask')))
           self._coreml_runtime.prepare(
               self.params,
               num_res=num_res,
@@ -298,6 +302,7 @@ class RunModel:
               num_evoformer_blocks=int(evo_cfg.evoformer_num_block),
               templates_enabled=bool(evo_cfg.template.enabled),
               expected_main_seq=expected_main_seq,
+              compact_extra_msa=use_extra_compaction,
           )
           self.last_coreml_prepare_s = time.perf_counter() - preparation_start
         generation = self._coreml_runtime.preparation_generation
