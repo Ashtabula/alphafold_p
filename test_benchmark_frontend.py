@@ -359,7 +359,7 @@ class FrontendTests(unittest.TestCase):
                 'backend': 'gpu',
                 'warm_runs': 1,
                 'subbatch': 16,
-                'dependency_build': str(Path(sys.prefix).resolve().parent / 'bridge'),
+                'dependency_build': str(base / 'installation' / 'bridge'),
                 'input': {
                     'target': 'SYN5',
                     'length': n_res,
@@ -372,7 +372,8 @@ class FrontendTests(unittest.TestCase):
             job_path = out / 'job.json'
             job_path.write_text(json.dumps(job))
             ct_pkg_dir = Path(ct.__file__).resolve().parent
-            with patch.object(bridge_act, 'verify_install', return_value=ct_pkg_dir), \
+            with patch.object(sys, 'prefix', str(base / 'installation' / 'env')), \
+                 patch.object(bridge_act, 'verify_install', return_value=ct_pkg_dir), \
                  patch.object(af_pipeline, 'DataPipeline', FakeDataPipeline), \
                  patch.object(af_data, 'get_model_haiku_params', return_value={}), \
                  patch.object(af_model, 'RunModel', FakeRunModel), \
@@ -380,7 +381,7 @@ class FrontendTests(unittest.TestCase):
                  patch.object(replay, 'export_input', side_effect=spy_export_input), \
                  patch.object(replay, 'export_prediction', side_effect=spy_export_prediction):
                 code = run.worker(job_path)
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 0, (out / 'worker.json').read_text())
             self.assertEqual(
                 events,
                 ['process_features', 'export_input', 'predict_0', 'export_prediction_cold', 'predict_1', 'export_prediction_warm'],

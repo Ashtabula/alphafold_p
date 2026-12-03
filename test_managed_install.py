@@ -1,5 +1,6 @@
 """Public launcher compatibility after consolidating the managed installer."""
 import importlib.util
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import tempfile
@@ -23,26 +24,19 @@ class ManagedInstallTests(unittest.TestCase):
 
     def test_automatic_backend_and_no_interactive_prompt(self):
         launcher=self.launcher()
-        for host,expected,args in [('Darwin-arm64','npu',[]),('Linux-x86_64','gpu',[]),('Darwin-arm64','gpu',['--device','gpu','--target','gfp','--no-fetch-msas'])]:
-            with self.subTest(host=host,args=args), tempfile.TemporaryDirectory() as d, patch.object(launcher,'ROOT',Path(d)), patch.object(install,'host_key',return_value=host), patch.object(install,'installation_lock',return_value=__import__('contextlib').nullcontext(7)), patch.object(install,'ensure',return_value=Path('/unused/python')) as ensure, patch.object(launcher.subprocess,'call',return_value=0) as call, patch('sys.argv',['run.py']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
-                installed=Path(d)/'.alphafold/installation.json'
-                installed.parent.mkdir(); installed.touch()
+        for host,expected,args in [('Darwin-arm64','both',[]),('Linux-x86_64','gpu',[]),('Darwin-arm64','gpu',['--device','gpu','--target','gfp','--no-fetch-msas'])]:
+            with self.subTest(host=host,args=args), tempfile.TemporaryDirectory() as d, patch.object(launcher,'ROOT',Path(d)), patch.object(install,'host_key',return_value=host), patch.object(install,'installation_lock',return_value=nullcontext(7)), patch.object(install,'ensure',return_value=Path('/unused/python')) as ensure, patch.object(launcher.subprocess,'call',return_value=0) as call, patch('sys.argv',['run.py']+args), patch('sys.stdin.isatty',return_value=True), patch('builtins.input',side_effect=AssertionError('unexpected prompt')):
                 self.assertEqual(launcher.main(),0)
-                self.assertEqual(ensure.call_args.args[:2],(Path(d),expected))
+                self.assertEqual(ensure.call_args.args[:2],(Path(d),'npu' if expected == 'both' else expected))
                 self.assertEqual(call.call_args.args[0][3:],['--device',expected]+(args[2:] if args else []))
                 self.assertEqual(call.call_args.kwargs['pass_fds'],(7,))
 
-    def test_missing_installation_requires_explicit_preparation(self):
+    def test_explicit_preparation_provisions_without_inference(self):
         launcher=self.launcher()
-        with tempfile.TemporaryDirectory() as d, patch.object(launcher,'ROOT',Path(d)), patch.object(install,'host_key',return_value='Darwin-arm64'), patch.object(install,'installation_lock',return_value=__import__('contextlib').nullcontext(7)), patch.object(install,'ensure',return_value=Path('/unused/python')) as ensure, patch.object(launcher.subprocess,'call',return_value=0) as call:
-            with patch('sys.argv',['run.py']):
-                with self.assertRaisesRegex(FileNotFoundError,'--prepare'):
-                    launcher.main()
-            ensure.assert_not_called()
-            call.assert_not_called()
-            with patch('sys.argv',['run.py','--prepare']):
-                self.assertEqual(launcher.main(),0)
-            self.assertIn('--prepare',call.call_args.args[0])
+        with tempfile.TemporaryDirectory() as d, patch.object(launcher,'ROOT',Path(d)), patch.object(install,'host_key',return_value='Darwin-arm64'), patch.object(install,'installation_lock',return_value=nullcontext(7)), patch.object(install,'ensure',return_value=Path('/unused/python')) as ensure, patch.object(launcher.subprocess,'call',return_value=0) as call, patch('sys.argv',['run.py','--prepare']):
+            self.assertEqual(launcher.main(),0)
+            ensure.assert_called_once_with(Path(d),'npu',force_managed=False,lock_fd=7)
+            self.assertEqual(call.call_args.args[0][3:],['--device','both','--prepare'])
 
     def test_positional_uninstall_does_not_import_installed_environment(self):
         launcher=self.launcher()
