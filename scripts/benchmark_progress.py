@@ -16,7 +16,7 @@ def backend_plan(device, platform, prepare=False):
 def runtime_counts(runner):
     rt=getattr(runner,'_coreml_runtime',None)
     if rt is None: return None
-    counts=rt.call_counts.copy(); stack=getattr(rt,'surgical_main_stack',None)
+    counts=dict(getattr(rt,'call_counts',{})); stack=getattr(rt,'surgical_main_stack',None)
     return (sum(v for k,v in counts.items() if k.endswith('/fused_block'))+int(getattr(stack,'executed_layers',0)),sum(v for k,v in counts.items() if k.endswith('/fused_extra_block')))
 
 

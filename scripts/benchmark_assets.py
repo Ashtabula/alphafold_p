@@ -90,6 +90,11 @@ def find_builds(reuse):
 
 def select_dependency(assets, builds, explicit=None):
     managed = ROOT/'.alphafold/bridge'
+    if explicit is not None and (Path(explicit).expanduser().resolve()/'activation.json').is_file():
+        from scripts.local_bridge_activation import verify_install
+        target = Path(explicit).expanduser().resolve()
+        verify_install(target,'stock'); verify_install(target,'native')
+        return target
     if managed.exists() and explicit is None:
         from scripts.local_bridge_activation import verify_install
         verify_install(managed,'stock'); verify_install(managed,'native')

@@ -23,7 +23,7 @@ Each target/backend runs one cold and one warm prediction by default.
 A 15-second Terminal heartbeat reports elapsed time, phase, process memory,
 system swap and observed Core ML block completions when available; native
 Main callbacks report only completed stacks, not fabricated per-layer progress.
-Results and matched GPU/Hybrid replay comparisons are written incrementally.
+Results and matched GPU/Hybrid replay comparisons are written incrementally. Scientific acceptance is deferred to Colab; the benchmark exit code describes execution, not structural similarity.
 `--prepare` remains an optional provision-only compatibility command.
 
 The stdlib bootstrap selects the platform before importing scientific packages.
