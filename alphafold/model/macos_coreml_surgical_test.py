@@ -14,6 +14,7 @@ def test_surgical_haiku(stage,half,device):
   import coremltools as ct
   from alphafold.model.macos_coreml_resident_test import oracle_layers
   from alphafold.model.macos_coreml_heterogeneous import build_stage
+  from alphafold.model.macos_coreml_stack_builder import native_fp16_available, native_main_available
   rng=np.random.default_rng(511)
   m=rng.normal(size=(6,4,16)).astype(np.float32);z=rng.normal(size=(4,4,8)).astype(np.float32)
   mask=np.ones((6,4),np.float32);pmask=np.ones((4,4),np.float32)
@@ -28,6 +29,8 @@ def test_surgical_haiku(stage,half,device):
   assert model.get_spec().description.output[0].type.multiArrayType.dataType==(
       ct.proto.FeatureTypes_pb2.ArrayFeatureType.FLOAT16 if half else ct.proto.FeatureTypes_pb2.ArrayFeatureType.FLOAT32)
   model=ct.models.MLModel(model.get_spec(),weights_dir=model.weights_dir,compute_units=unit)
+  # Verified native bridges preserve fp16 outputs. Stock promotes them to fp32.
+  native=native_main_available(ct) or native_fp16_available(ct)
   if device=='CPU_AND_NE':
     from coremltools.models.compute_plan import MLComputePlan
     plan=MLComputePlan.load_from_path(model.get_compiled_model_path(),compute_units=unit)
@@ -41,10 +44,6 @@ def test_surgical_haiku(stage,half,device):
     feed=dict(msa_act=np.array(mi,dtype=dtype,copy=True),pair_act=np.array(zi,dtype=dtype,copy=True),
         msa_mask=ma.copy(),pair_mask=pm.copy(),**mw,**pw)
     out=model.predict({k:v for k,v in feed.items() if k in names})['out']
-    # The retained stock Python bridge promotes fp16 output; the explicit
-    # task-local bridge must preserve it. Check graph and host contracts.
-    from pathlib import Path
-    native='parity-c5-fp16-bridge' in str(Path(ct.__file__))
     assert out.dtype==(dtype if native else np.float32)
     np.testing.assert_allclose(out,ref,rtol=.02 if low_precision else .001,atol=.025 if low_precision else .001)
 
