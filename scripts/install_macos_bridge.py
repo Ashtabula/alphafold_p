@@ -42,7 +42,7 @@ def install(work, cmake, command_runner=None):
             return
         except (FileNotFoundError, ValueError, KeyError):
             pass  # Valid artifacts with incomplete smoke must run smoke again.
-    if not (work/'source-gate.json').exists():
+    if not (work/'activation.json').exists():
         recipe.prepare(work)
     env = os.environ.copy()
     env.pop('PYTHONPATH', None); env.pop('PYTHONHOME', None)

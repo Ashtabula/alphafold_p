@@ -190,7 +190,25 @@ def prepare(work, archive_fixture=None, fix_fixture=None):
         raise ValueError('Bridge requires numpy 1.26.4 and coremltools 9.0')
     work.mkdir(parents=True, exist_ok=True)
     if (work / 'source-gate.json').exists():
-        return verify_sources(work)
+        try:
+            return verify_sources(work)
+        except ValueError as error:
+            # A failed, owned preparation can be rebuilt from authenticated
+            # inputs; never repair an already sealed or activated bridge.
+            if (work / 'build.json').exists() or (work / 'activation.json').exists():
+                raise
+            owner_path = work / 'ownership.json'
+            if owner_path.is_symlink() or not owner_path.is_file():
+                raise
+            owner = json.loads(owner_path.read_text())
+            if (owner.get('version') != 1 or owner.get('component') != 'coreml-bridge' or
+                    owner.get('root') != str(work.resolve()) or
+                    owner.get('project') != str(Path(__file__).resolve().parents[1])):
+                raise
+            checked(work / 'downloads/coremltools.tar.gz', ARCHIVE_SHA)
+            checked(work / 'downloads/CoreMLPythonArray.mm', FIX_SHA)
+            print('Rebuilding incomplete bridge sources: ' + str(error), file=sys.stderr, flush=True)
+            (work / 'source-gate.json').rename(work / ('source-gate-interrupted-' + str(time.time_ns()) + '.json'))
     # Ownership exists before any download/build so partial installs remain tracked.
     write_json(work / 'ownership.json', dict(version=1, component='coreml-bridge',
         root=str(work.resolve()), project=str(Path(__file__).resolve().parents[1]),
@@ -225,13 +243,22 @@ def prepare(work, archive_fixture=None, fix_fixture=None):
         headers_present=Path(report['python']['include']).is_dir() and Path(numpy.get_include()).is_dir())
     report['status'] = 'PASS' if all(report['gates'].values()) else 'FAIL'
     write_json(work / 'source-gate.json', report)
-    return report
+    return verify_sources(work)
 
 
 def macho_arm64(path):
     with Path(path).open('rb') as f:
         header = f.read(8)
     return len(header) == 8 and struct.unpack('<II', header) == (0xfeedfacf, 0x100000c)
+
+
+def describe_hash_diff(expected, actual):
+    missing = sorted(expected.keys() - actual.keys())
+    extra = sorted(actual.keys() - expected.keys())
+    changed = sorted(name for name in expected.keys() & actual.keys() if expected[name] != actual[name])
+    return 'missing=%d %r; extra=%d %r; changed=%d %r' % (
+        len(missing), missing[:20], len(extra), extra[:20], len(changed),
+        [(name, expected[name], actual[name]) for name in changed[:20]])
 
 
 def verify_sources(work, refresh=False):
@@ -247,8 +274,10 @@ def verify_sources(work, refresh=False):
         actual = tree_hashes(work / flavor / ('coremltools-' + BASE))
         # CMake's upstream POST_BUILD writes this one generated file to source.
         actual.pop('coremltools/libcoremlpython.so', None)
-        if actual != hashes or (not refresh and gate['sources'][flavor] != hashes):
-            raise ValueError('Build source changed')
+        if actual != hashes:
+            raise ValueError('Build source changed (%s, extracted tree): %s' % (flavor, describe_hash_diff(hashes, actual)))
+        if not refresh and gate['sources'][flavor] != hashes:
+            raise ValueError('Build source changed (%s, source receipt): %s' % (flavor, describe_hash_diff(hashes, gate['sources'][flavor])))
         if refresh:
             gate['sources'][flavor] = hashes
     if refresh:

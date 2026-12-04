@@ -84,6 +84,21 @@ class RecipeTest(unittest.TestCase):
                     installer.install(work,'unused')
                 prepare.assert_called_once_with(work)
 
+    def test_source_hash_diff_distinguishes_missing_extra_changed(self):
+        diff = b.describe_hash_diff({'a':'old','b':'same','c':'gone'}, {'a':'new','b':'same','d':'extra'})
+        self.assertIn("missing=1 ['c']", diff)
+        self.assertIn("extra=1 ['d']", diff)
+        self.assertIn("changed=1 [('a', 'old', 'new')]", diff)
+
+    def test_existing_partial_gate_is_rechecked_before_build(self):
+        with tempfile.TemporaryDirectory(dir=self.temporary_root) as name:
+            work = Path(name)
+            (work/'source-gate.json').write_text('{}')
+            with mock.patch.object(b,'prepare',side_effect=RuntimeError('recheck partial')) as prepare:
+                with self.assertRaisesRegex(RuntimeError,'recheck partial'):
+                    installer.install(work,'unused')
+                prepare.assert_called_once_with(work)
+
     def test_failed_smoke_retries_without_rebuild(self):
         with tempfile.TemporaryDirectory(dir=self.temporary_root) as name:
             work=Path(name)/'bridge'; work.mkdir()
